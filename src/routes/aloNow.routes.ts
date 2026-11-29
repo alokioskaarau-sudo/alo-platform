@@ -970,7 +970,8 @@ aloNowRouter.get(
 AND (
   ($2::boolean AND
 (
-  r.status IN (
+  r.archived_at IS NOT NULL
+  OR r.status IN (
     'EXPIRED', 'REJECTED', 'CANCELLED',
     'DELIVERED', 'COMPLETED'
   )
@@ -1011,7 +1012,9 @@ AND (
 )
 )
   OR
-  (NOT $2::boolean AND NOT
+  (NOT $2::boolean
+ AND r.archived_at IS NULL
+ AND NOT
 (
   r.status IN (
     'EXPIRED', 'REJECTED', 'CANCELLED',
@@ -2094,6 +2097,7 @@ aloNowRouter.get(
           LIMIT 1
         ) o ON TRUE
         WHERE r.workspace = 'AARAU'
+          AND r.archived_at IS NULL
           AND r.status = 'CONTACTED'
           AND m.fulfillment_method = 'INTERNAL_DELIVERY'
           AND m.accepted_by = $1
@@ -2152,6 +2156,8 @@ aloNowRouter.get(
               AND r.quoted_delivery_fee_chf = 12.90
               AND r.archived_at IS NULL AND r.driver_user_id IS NULL)
         )
+          AND r.archived_at IS NULL
+          AND r.driver_user_id IS NULL
           AND d.approved=TRUE
           AND d.availability_status='ONLINE'
           AND d.last_seen_at>NOW()-INTERVAL '3 minutes'
