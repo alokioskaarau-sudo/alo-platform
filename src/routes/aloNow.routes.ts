@@ -767,6 +767,24 @@ aloNowRouter.post("/order-requests", async (req, res) => {
     if (!result.rows[0]) {
       return res.status(409).json({ ok: false, error: "REQUEST_ID_ALREADY_USED" });
     }
+    // V3905_STANDARD_DRIVER: send after committed, idempotent request creation.
+    if (quote.status === "STANDARD") {
+      try {
+        const {sendAloNowDriverOfferPushV3562} = await import(
+          "../modules/aloNow/aloNowDriverOfferPush.v3562.js"
+        );
+        const pushResult = await sendAloNowDriverOfferPushV3562(
+          result.rows[0].id, workspace
+        );
+        console.info("ALO_NOW_STANDARD_PUSH", {
+          recipients: pushResult.recipients,
+          accepted: pushResult.accepted,
+          errors: pushResult.errors
+        });
+      } catch {
+        console.error("ALO_NOW_STANDARD_PUSH_FAILED");
+      }
+    }
     return res.status(202).json({ ok: true, requestId: result.rows[0].id,
       status: "PENDING_REVIEW", checkoutAllowed: false, customerStatusToken,
       verifiedSubtotalCHF: verifiedCart.subtotalCHF, currency: "CHF",
@@ -1678,7 +1696,7 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
       )
       AND recovery_offer.subtotal_chf =
           r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf = 12.90
+      AND recovery_offer.delivery_fee_chf >= 12.90
       AND recovery_offer.extra_fee_chf >= 0
       AND recovery_offer.total_chf =
           recovery_offer.subtotal_chf
@@ -1711,7 +1729,7 @@ AND NOT (
       )
       AND recovery_offer.subtotal_chf =
           r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf = 12.90
+      AND recovery_offer.delivery_fee_chf >= 12.90
       AND recovery_offer.extra_fee_chf >= 0
       AND recovery_offer.total_chf =
           recovery_offer.subtotal_chf
@@ -1749,7 +1767,7 @@ AND NOT (
                     AND mo.status = 'ACCEPTED'
                     AND mo.subtotal_chf =
                         r.verified_subtotal_chf
-                    AND mo.delivery_fee_chf = 12.90
+                    AND mo.delivery_fee_chf >= 12.90
                     AND mo.extra_fee_chf >= 0
                     AND mo.total_chf =
                         mo.subtotal_chf +
@@ -1767,6 +1785,79 @@ AND NOT (
         readinessV3583.rows[0]?.ready === true;
     }
 
+    // V3730_CUSTOMER_FULFILLMENT_STATUS
+    // Only a token-authorized, verified online-paid Shopify order
+    // may expose its packing and delivery progress.
+    // Never expose the Shopify order ID or internal staff IDs.
+    let customerFulfillmentV3730: null | {
+      packStatus: string | null;
+      deliveryStatus: string | null;
+      packingProgress: {
+        expected: number;
+        packed: number;
+        percent: number;
+      } | null;
+    } = null;
+
+    if (row.payment_phase === 'PAYMENT_CONFIRMED') {
+      const fulfillmentV3730 = await db.query<{
+        pack_status: string | null;
+        delivery_status: string | null;
+        expected: number;
+        packed: number;
+      }>(`
+        SELECT
+          f.pack_status,
+          d.delivery_status,
+          COALESCE(items.expected, 0)::int AS expected,
+          COALESCE(items.packed, 0)::int AS packed
+        FROM public.alo_now_order_requests r
+        JOIN public.alo_now_payment_states p
+          ON p.request_id = r.id
+        LEFT JOIN public.order_fulfillment_workflow f
+          ON f.shopify_order_id = p.shopify_order_id
+        LEFT JOIN public.alo_now_deliveries d
+          ON d.shopify_order_id = p.shopify_order_id
+        LEFT JOIN LATERAL (
+          SELECT
+            COALESCE(SUM(expected_quantity), 0) AS expected,
+            COALESCE(SUM(packed_quantity), 0) AS packed
+          FROM public.order_pack_items
+          WHERE shopify_order_id = p.shopify_order_id
+        ) items ON TRUE
+        WHERE r.id = $1::uuid
+          AND r.customer_status_token_hash = $2
+          AND r.archived_at IS NULL
+          AND p.phase = 'PAYMENT_CONFIRMED'
+          AND p.payment_method = 'ONLINE'
+          AND p.shopify_order_id IS NOT NULL
+        LIMIT 1
+      `, [id, digest]);
+
+      const fulfillmentRow = fulfillmentV3730.rows[0];
+
+      if (fulfillmentRow) {
+        const expected = Math.max(
+          0, Number(fulfillmentRow.expected) || 0
+        );
+        const packed = Math.max(
+          0, Number(fulfillmentRow.packed) || 0
+        );
+
+        customerFulfillmentV3730 = {
+          packStatus: fulfillmentRow.pack_status,
+          deliveryStatus: fulfillmentRow.delivery_status,
+          packingProgress: expected > 0 ? {
+            expected,
+            packed: Math.min(expected, packed),
+            percent: Math.min(
+              100, Math.round(100 * packed / expected)
+            )
+          } : null
+        };
+      }
+    }
+
     const message = status === 'DRIVER_OFFERED' ? 'Wir suchen einen verfügbaren Fahrer.' :
       status === 'DRIVER_ACCEPTED' ? 'Ein Fahrer hat deine Anfrage vorläufig angenommen. Noch keine Bestellung oder Zahlung.' :
       status === 'EXPIRED' ? 'Die Fahrerreservierung ist abgelaufen. Bitte beim Team nachfragen.' :
@@ -1776,6 +1867,17 @@ AND NOT (
     return res.status(200).json({
       ok: true, requestId: id, status,
       manualOffer,
+      paymentConfirmed: customerFulfillmentV3730 !== null,
+      paymentPhase: customerFulfillmentV3730
+        ? 'PAYMENT_CONFIRMED'
+        : row.payment_phase === 'AWAITING_PAYMENT'
+          ? 'AWAITING_PAYMENT'
+          : null,
+      packStatus: customerFulfillmentV3730?.packStatus ?? null,
+      packingProgress:
+        customerFulfillmentV3730?.packingProgress ?? null,
+      deliveryStatus:
+        customerFulfillmentV3730?.deliveryStatus ?? null,
       message, checkoutAllowed: checkoutReadyV3583,
       reservationExpiresAt: expiryMs === null ? null : new Date(expiryMs).toISOString()
     });
@@ -2021,13 +2123,7 @@ aloNowRouter.get(
   requireStaffAuth,
   async (_req,res) => {
 
-    // V3563_GUARDED_DRIVER_RELEASE
-    if (process.env.ALO_NOW_MANUAL_DRIVER_DISPATCH_ENABLED !== "true") {
-      return res.status(503).json({
-        ok: false,
-        error: "MANUAL_DRIVER_DISPATCH_NOT_ENABLED"
-      });
-    }
+    // V3905_STANDARD_DRIVER: standard queue works independently of manual dispatch.
 
     if (process.env.ALO_NOW_REQUESTS_ENABLED !== "true") {
       return res.status(503).json({ok:false,error:"REQUESTS_DISABLED"});
@@ -2038,16 +2134,39 @@ aloNowRouter.get(
       const result=await db.query(`
         SELECT r.id,r.workspace,r.road_distance_km,
                r.created_at,
-               jsonb_array_length(r.items) AS line_count
+               jsonb_array_length(r.items) AS line_count,
+               r.items,
+               r.delivery_address,
+               r.verified_subtotal_chf,
+               r.quoted_delivery_fee_chf,
+               NULL::jsonb AS delivery_contact,
+               r.status,
+               r.quote_status,
+               r.reservation_expires_at
         FROM alo_now_order_requests r
         JOIN alo_driver_profiles d ON d.staff_user_id=$1
-        WHERE r.status='DRIVER_OFFERED'
-          AND r.quote_status='MANUAL_APPROVAL'
+        WHERE (
+          (r.status='DRIVER_OFFERED' AND r.quote_status='MANUAL_APPROVAL' AND $2::boolean)
+          OR (r.status='PENDING_REVIEW' AND r.quote_status='STANDARD'
+              AND r.quoted_delivery_fee_chf = 12.90
+              AND r.archived_at IS NULL AND r.driver_user_id IS NULL)
+        )
           AND d.approved=TRUE
           AND d.availability_status='ONLINE'
           AND d.last_seen_at>NOW()-INTERVAL '3 minutes'
           AND (d.home_workspace='ONLINE' OR d.home_workspace=r.workspace)
           AND r.verified_at IS NOT NULL
+          AND (
+            (r.quote_status='STANDARD'
+             AND r.verified_subtotal_chf > 0
+             AND r.delivery_contact IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM public.alo_now_merchant_acceptances m WHERE m.request_id=r.id)
+             AND NOT EXISTS (SELECT 1 FROM public.alo_now_checkout_attempts c WHERE c.request_id=r.id)
+             AND NOT EXISTS (SELECT 1 FROM public.alo_now_payment_states p
+                             WHERE p.request_id=r.id AND
+                             (p.payment_method IS NOT NULL OR p.phase NOT IN ('AWAITING_DRIVER','DRIVER_ACCEPTED'))))
+            OR
+            (r.quote_status='MANUAL_APPROVAL'
           AND EXISTS (
             SELECT 1 FROM alo_now_manual_offers o
             WHERE o.request_id=r.id
@@ -2061,11 +2180,96 @@ aloNowRouter.get(
               AND o.extra_fee_chf>=0
               AND o.total_chf=o.subtotal_chf+
                   o.delivery_fee_chf+o.extra_fee_chf
+          ))
           )
         ORDER BY r.created_at ASC LIMIT 30
-      `,[staff.id]);
+      `,[staff.id,process.env.ALO_NOW_MANUAL_DRIVER_DISPATCH_ENABLED === "true"]);
       res.setHeader("Cache-Control","no-store");
-      return res.json({ok:true,offers:result.rows,checkoutAllowed:false});
+
+      // ALO_NOW_V3980_OWN_REQUESTS
+      // Only requests assigned to this authenticated driver.
+      // Payment and checkout states come from the database.
+      const ownV3980 = await db.query(`
+        SELECT
+          r.id,
+          r.workspace,
+          r.road_distance_km,
+          r.created_at,
+          jsonb_array_length(r.items) AS line_count,
+          r.items,
+          r.delivery_address,
+          r.delivery_contact,
+          r.verified_subtotal_chf,
+          r.quoted_delivery_fee_chf,
+          r.quote_status,
+          r.status,
+          r.driver_user_id,
+          r.reservation_expires_at,
+          (r.reservation_expires_at > NOW())
+            AS reservation_active,
+          p.phase AS payment_phase,
+          p.shopify_order_id,
+          c.status AS checkout_status,
+          c.expected_total_chf,
+          CASE
+            WHEN p.phase = 'PAYMENT_CONFIRMED'
+             AND p.payment_method = 'ONLINE'
+             AND p.shopify_order_id ~
+                 '^gid://shopify/Order/[1-9][0-9]*$'
+             AND EXISTS (
+               SELECT 1
+               FROM public.alo_now_deliveries d
+               JOIN public.order_fulfillment_workflow f
+                 ON f.shopify_order_id = d.shopify_order_id
+               WHERE d.shopify_order_id = p.shopify_order_id
+                 AND d.assigned_driver_user_id::text = $1::text
+                 AND d.delivery_status IN (
+                   'DRIVER_ASSIGNED',
+                   'READY_FOR_PICKUP',
+                   'PICKED_UP',
+                   'ON_THE_WAY'
+                 )
+             )
+            THEN TRUE
+            ELSE FALSE
+          END AS verified_paid
+        FROM public.alo_now_order_requests r
+
+        LEFT JOIN public.alo_now_payment_states p
+          ON p.request_id = r.id
+
+        LEFT JOIN LATERAL (
+          SELECT status, expected_total_chf
+          FROM public.alo_now_checkout_attempts
+          WHERE request_id = r.id
+          ORDER BY created_at DESC,
+                   checkout_reference DESC
+          LIMIT 1
+        ) c ON TRUE
+
+        WHERE r.driver_user_id::text = $1::text
+          AND r.archived_at IS NULL
+          AND r.status = 'DRIVER_ACCEPTED'
+
+        ORDER BY r.created_at DESC
+        LIMIT 30
+      `, [String(staff.id)]);
+
+      const combinedV3980 = new Map();
+
+      for (const row of result.rows) {
+        combinedV3980.set(row.id, row);
+      }
+
+      for (const row of ownV3980.rows) {
+        combinedV3980.set(row.id, row);
+      }
+
+      return res.json({
+        ok: true,
+        offers: Array.from(combinedV3980.values()),
+        checkoutAllowed: false
+      });
     } catch (error) {
       console.error("V3557 DRIVER LIST FAILED");
       return res.status(503).json({ok:false,error:"OFFERS_UNAVAILABLE"});
@@ -2078,13 +2282,7 @@ aloNowRouter.post(
   requireStaffAuth,
   async (req,res) => {
 
-    // V3563_GUARDED_DRIVER_RELEASE
-    if (process.env.ALO_NOW_MANUAL_DRIVER_DISPATCH_ENABLED !== "true") {
-      return res.status(503).json({
-        ok: false,
-        error: "MANUAL_DRIVER_DISPATCH_NOT_ENABLED"
-      });
-    }
+    // V3905_STANDARD_DRIVER: manual payment and dispatch flags stay separate.
 
     if (process.env.ALO_NOW_REQUESTS_ENABLED !== "true") {
       return res.status(503).json({ok:false,error:"REQUESTS_DISABLED"});
@@ -2128,7 +2326,7 @@ aloNowRouter.post(
              AND reservation_expires_at>NOW())
           +
           (SELECT COUNT(*) FROM alo_now_deliveries
-           WHERE assigned_driver_user_id=$1
+           WHERE assigned_driver_user_id::text=$1::text
              AND delivery_status IN
                ('DRIVER_ASSIGNED','READY_FOR_PICKUP','PICKED_UP','ON_THE_WAY'))
         )::integer AS n
@@ -2145,9 +2343,25 @@ aloNowRouter.post(
             driver_accepted_at=NOW(),
             reservation_expires_at=NOW()+INTERVAL '10 minutes',
             updated_at=NOW()
-        WHERE r.id=$1 AND r.status='DRIVER_OFFERED'
-          AND r.quote_status='MANUAL_APPROVAL'
+        WHERE r.id=$1
+          AND r.archived_at IS NULL
+          AND r.driver_user_id IS NULL
+          AND r.verified_at IS NOT NULL
+          AND r.delivery_contact IS NOT NULL
           AND (r.workspace=$3 OR $3='ONLINE')
+          AND NOT EXISTS (SELECT 1 FROM public.alo_now_merchant_acceptances m WHERE m.request_id=r.id)
+          AND NOT EXISTS (SELECT 1 FROM public.alo_now_checkout_attempts c WHERE c.request_id=r.id)
+          AND (
+            (r.status='PENDING_REVIEW' AND r.quote_status='STANDARD'
+             AND r.quoted_delivery_fee_chf = 12.90
+             AND r.verified_subtotal_chf > 0
+             AND NOT EXISTS (SELECT 1 FROM public.alo_now_manual_offers o WHERE o.request_id=r.id)
+             AND NOT EXISTS (SELECT 1 FROM public.alo_now_payment_states p
+                             WHERE p.request_id=r.id AND
+                             (p.payment_method IS NOT NULL OR p.phase NOT IN ('AWAITING_DRIVER','DRIVER_ACCEPTED'))))
+            OR
+            ($4::boolean AND r.status='DRIVER_OFFERED'
+             AND r.quote_status='MANUAL_APPROVAL'
           AND EXISTS (
             SELECT 1 FROM alo_now_manual_offers o
             WHERE o.request_id=r.id
@@ -2161,9 +2375,11 @@ aloNowRouter.post(
               AND o.extra_fee_chf>=0
               AND o.total_chf=o.subtotal_chf+
                   o.delivery_fee_chf+o.extra_fee_chf
+          ))
           )
-        RETURNING id,status,workspace,reservation_expires_at
-      `,[id,staff.id,d.home_workspace]);
+        RETURNING id,status,workspace,reservation_expires_at,quote_status
+      `,[id,staff.id,d.home_workspace,
+          process.env.ALO_NOW_MANUAL_DRIVER_DISPATCH_ENABLED === "true"]);
 
       if (!updated.rows[0]) {
         await client.query("ROLLBACK");
@@ -2178,7 +2394,8 @@ aloNowRouter.post(
     // Ohne Zahlungsuebergang keine erfolgreiche Fahrerannahme.
     // Ein Fehler rollt die bereits begonnene Transaktion zurueck.
     if (
-      process.env.ALO_NOW_MANUAL_DRIVER_PAYMENT_ENABLED !== "true"
+      process.env.ALO_NOW_MANUAL_DRIVER_PAYMENT_ENABLED !== "true" &&
+      updated.rows[0].quote_status === "MANUAL_APPROVAL"
     ) {
       throw new Error("MANUAL_DRIVER_PAYMENT_DISABLED");
     }
@@ -2215,7 +2432,7 @@ aloNowRouter.post(
             )
             AND m.status = 'ACCEPTED'
             AND m.subtotal_chf = r.verified_subtotal_chf
-            AND m.delivery_fee_chf = 12.90
+            AND m.delivery_fee_chf >= 12.90
             AND m.extra_fee_chf >= 0
             AND m.total_chf =
               m.subtotal_chf + m.delivery_fee_chf + m.extra_fee_chf
@@ -2226,7 +2443,25 @@ aloNowRouter.post(
           throw new Error("LATEST_MANUAL_OFFER_INVALID");
         }
 
-        const merchantV3586 = await client.query(`
+      } else if (eligibilityV3586.rows[0].quote_status === "STANDARD") {
+        const standardV3905 = await client.query(`
+          SELECT 1 FROM public.alo_now_order_requests r
+          WHERE r.id=$1 AND r.status='DRIVER_ACCEPTED'
+            AND r.driver_user_id=$2
+            AND r.verified_at IS NOT NULL
+            AND r.quote_status='STANDARD'
+            AND r.quoted_delivery_fee_chf=12.90
+            AND r.verified_subtotal_chf>0
+            AND r.delivery_contact IS NOT NULL
+            AND r.reservation_expires_at>NOW()
+        `,[id,String(staff.id)]);
+        if (standardV3905.rowCount !== 1) throw new Error("STANDARD_RESERVATION_INVALID");
+      } else {
+        throw new Error("QUOTE_TYPE_NOT_ELIGIBLE");
+      }
+
+      // Shared atomic merchant acceptance and payment transition.
+      const merchantV3586 = await client.query(`
           INSERT INTO public.alo_now_merchant_acceptances (
             request_id, fulfillment_method, assigned_driver_id,
             accepted_by, capacity_confirmed_at,
@@ -2265,7 +2500,6 @@ aloNowRouter.post(
         if (paymentV3586.rowCount !== 1) {
           throw new Error("PAYMENT_STATE_CONFLICT");
         }
-      }
     }
       await client.query("COMMIT");
       const checkoutV3590 =
@@ -2544,7 +2778,7 @@ aloNowRouter.post(
       )
       AND recovery_offer.subtotal_chf =
           r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf = 12.90
+      AND recovery_offer.delivery_fee_chf >= 12.90
       AND recovery_offer.extra_fee_chf >= 0
       AND recovery_offer.total_chf =
           recovery_offer.subtotal_chf
@@ -2577,7 +2811,7 @@ AND NOT (
       )
       AND recovery_offer.subtotal_chf =
           r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf = 12.90
+      AND recovery_offer.delivery_fee_chf >= 12.90
       AND recovery_offer.extra_fee_chf >= 0
       AND recovery_offer.total_chf =
           recovery_offer.subtotal_chf
@@ -2615,7 +2849,7 @@ AND NOT (
                       AND mo.status = 'ACCEPTED'
                       AND mo.subtotal_chf =
                           r.verified_subtotal_chf
-                      AND mo.delivery_fee_chf = 12.90
+                      AND mo.delivery_fee_chf >= 12.90
                       AND mo.extra_fee_chf >= 0
                       AND mo.total_chf =
                           mo.subtotal_chf
@@ -2658,7 +2892,7 @@ AND NOT (
       )
       AND recovery_offer.subtotal_chf =
           r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf = 12.90
+      AND recovery_offer.delivery_fee_chf >= 12.90
       AND recovery_offer.extra_fee_chf >= 0
       AND recovery_offer.total_chf =
           recovery_offer.subtotal_chf
@@ -2685,7 +2919,7 @@ AND NOT (
                         WHERE latest.request_id = r.id
                       )
                       AND mo.subtotal_chf = r.verified_subtotal_chf
-                      AND mo.delivery_fee_chf = 12.90
+                      AND mo.delivery_fee_chf >= 12.90
                       AND mo.extra_fee_chf >= 0
                       AND mo.total_chf =
                           mo.subtotal_chf
@@ -2947,7 +3181,7 @@ aloNowRouter.post(
           )
           AND status = 'ACCEPTED'
           AND subtotal_chf = $2::numeric
-          AND delivery_fee_chf = 12.90
+          AND delivery_fee_chf >= 12.90
           AND extra_fee_chf >= 0
           AND total_chf =
               subtotal_chf + delivery_fee_chf + extra_fee_chf

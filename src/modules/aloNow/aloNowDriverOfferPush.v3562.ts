@@ -1,3 +1,4 @@
+// ALO_NOW_V3979_STANDARD_PUSH
 
 // V3562_DRIVER_PUSH
 // Only eligible, recently online drivers receive this notification.
@@ -23,8 +24,30 @@ export async function sendAloNowDriverOfferPushV3562(
         SELECT 1 FROM public.alo_now_order_requests r
         WHERE r.id = $2
           AND r.workspace = $1
-          AND r.status = 'DRIVER_OFFERED'
-          AND r.quote_status = 'MANUAL_APPROVAL'
+          AND r.archived_at IS NULL
+          AND r.driver_user_id IS NULL
+          AND r.verified_at IS NOT NULL
+          AND r.delivery_contact IS NOT NULL
+          AND (
+            (
+              r.status = 'DRIVER_OFFERED'
+              AND r.quote_status = 'MANUAL_APPROVAL'
+            )
+            OR (
+              r.status = 'PENDING_REVIEW'
+              AND r.quote_status = 'STANDARD'
+              AND r.quoted_delivery_fee_chf = 12.90
+              AND r.verified_subtotal_chf > 0
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.alo_now_merchant_acceptances m
+            WHERE m.request_id = r.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.alo_now_checkout_attempts c
+            WHERE c.request_id = r.id
+          )
       )
   `, [workspace, requestId]);
 

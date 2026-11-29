@@ -189,7 +189,10 @@ export function validateAloNowStoredCheckoutRow(
   const fee = row.quote_status === "MANUAL_APPROVAL"
     ? moneyCents(manualFeeRow.manual_delivery_fee_chf)
     : moneyCents(row.delivery_fee_chf);
-  if (fee !== 1290n)
+  if (
+    (row.quote_status === "STANDARD" && fee !== 1290n) ||
+    (row.quote_status === "MANUAL_APPROVAL" && fee < 1290n)
+  )
     reject("INVALID_DELIVERY_FEE");
 
   // ALO_NOW_V3078_MANUAL_PRICE_PROOF
@@ -218,7 +221,7 @@ export function validateAloNowStoredCheckoutRow(
     const manualTotal = moneyCents(manual.manual_total_chf);
 
     if (
-      manualBase !== 1290n ||
+      manualBase < 1290n ||
       manualSubtotal !== moneyCents(row.verified_subtotal_chf) ||
       manualSubtotal + manualBase + manualExtra !== manualTotal
     ) reject("MANUAL_OFFER_TOTAL_MISMATCH");
@@ -355,7 +358,7 @@ export async function loadAloNowStoredCheckoutSnapshot(
       )
       AND recovery_offer.subtotal_chf =
           r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf = 12.90
+      AND recovery_offer.delivery_fee_chf >= 12.90
       AND recovery_offer.extra_fee_chf >= 0
       AND recovery_offer.total_chf =
           recovery_offer.subtotal_chf
@@ -388,7 +391,7 @@ export async function loadAloNowStoredCheckoutSnapshot(
        ORDER BY version DESC
        LIMIT 1
      ) manual ON TRUE
-     WHERE r.id = $1`,
+     WHERE r.id = $1 AND r.archived_at IS NULL`,
     [requestId]
   );
 

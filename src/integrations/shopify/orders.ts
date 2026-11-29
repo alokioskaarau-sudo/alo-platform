@@ -33,6 +33,28 @@ const ORDER_FIELDS = `
     }
   }
 
+
+  noteAttributes: customAttributes {
+    name: key
+    value
+  }
+
+  discountCodes
+
+  totalOutstandingSet {
+    shopMoney {
+      amount
+      currencyCode
+    }
+  }
+
+  totalRefundedSet {
+    shopMoney {
+      amount
+      currencyCode
+    }
+  }
+
   totalDiscountsSet {
     shopMoney {
       amount

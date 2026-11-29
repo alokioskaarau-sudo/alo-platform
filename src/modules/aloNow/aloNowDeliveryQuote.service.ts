@@ -2,10 +2,10 @@
  * Business rules only. Distance must come from a trusted server-side road router.
  * A client-supplied distance is NEVER a valid source for quote calculation.
  */
-export const ALO_NOW_BASE_FEE_CHF = 9.90;
+export const ALO_NOW_BASE_FEE_CHF = 12.90;
 export const ALO_NOW_STANDARD_RADIUS_KM = 12;
 export type AloNowQuoteDecision =
-  | { status: "STANDARD"; deliveryFeeCHF: 9.90; distanceKm: number; approvalRequired: false }
+  | { status: "STANDARD"; deliveryFeeCHF: 12.90; distanceKm: number; approvalRequired: false }
   | { status: "MANUAL_APPROVAL"; deliveryFeeCHF: null; distanceKm: number; approvalRequired: true }
   | { status: "ROUTE_UNVERIFIED"; deliveryFeeCHF: null; distanceKm: null; approvalRequired: true };
 

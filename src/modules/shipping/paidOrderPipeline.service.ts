@@ -1,3 +1,4 @@
+import {matchAloNowPaidOrderV3699} from "../aloNow/aloNowPaymentMatcher.v3699.js";
 import {
   getShopifyOrderById,
 } from "../../integrations/shopify/orders.js";
@@ -92,6 +93,10 @@ export async function processPaidShopifyOrder(
 
 
   // ----------------------------------------------------------
+  // ALO_NOW_V3987_VERIFIED_PAYMENT_BRIDGE
+  const aloNowPaymentMatchV3988 =
+    await matchAloNowPaidOrderV3699(order);
+
   // BEREITS FULFILLED
   // ----------------------------------------------------------
 
@@ -127,6 +132,13 @@ export async function processPaidShopifyOrder(
 
   const pickup =
     fulfillmentType === "PICKUP";
+
+  if (
+    aloNowPaymentMatchV3988 !== "NOT_ALO_NOW" &&
+    fulfillmentType !== "ALO_NOW"
+  ) {
+    throw new Error("ALO_NOW_FULFILLMENT_TYPE_CONFLICT");
+  }
 
   console.log(
     `Bestellung ${order.name}:`,
@@ -212,7 +224,8 @@ export async function processPaidShopifyOrder(
         order.name,
         "AARAU",
         ageClassification.requiresAgeCheck,
-        ageClassification.ageRequirement
+        ageClassification.ageRequirement,
+        aloNowPaymentMatchV3988 !== "NOT_ALO_NOW"
       );
 
     try {

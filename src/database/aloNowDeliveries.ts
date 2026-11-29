@@ -111,8 +111,10 @@ export async function ensureAloNowDelivery(
   fulfillmentWorkspace: AloNowWorkspace = "ONLINE",
   requiresAgeCheck = false,
   ageRequirement: AloNowAgeRequirement =
-    requiresAgeCheck ? "AGE_18" : "NONE"
+    requiresAgeCheck ? "AGE_18" : "NONE",
+  matchedAloNowRequest = false
 ): Promise<AloNowDelivery> {
+  // ALO_NOW_V3988_PAID_DRIVER_HANDOVER
   const result =
     await db.query<AloNowDelivery>(
       `
@@ -122,9 +124,12 @@ export async function ensureAloNowDelivery(
           fulfillment_workspace,
           requires_age_check,
           age_requirement,
-          age_verification_status
+          age_verification_status,
+          assigned_driver_user_id,
+          delivery_status,
+          assigned_at
         )
-        VALUES (
+        SELECT
           $1,
           $2,
           $3,
@@ -134,8 +139,59 @@ export async function ensureAloNowDelivery(
             WHEN $5 = 'NONE'
               THEN 'NOT_REQUIRED'
             ELSE 'PENDING'
+          END,
+          CASE WHEN $6::boolean
+            THEN binding.driver_user_id::bigint
+            ELSE NULL::bigint
+          END,
+          CASE
+            WHEN $6::boolean
+              AND binding.driver_user_id IS NOT NULL
+            THEN 'DRIVER_ASSIGNED'
+            ELSE 'WAITING_FOR_DRIVER'
+          END,
+          CASE
+            WHEN $6::boolean
+              AND binding.driver_user_id IS NOT NULL
+            THEN NOW()
+            ELSE NULL
           END
-        )
+        FROM (SELECT 1) seed
+        LEFT JOIN LATERAL (
+          SELECT r.id, r.driver_user_id
+          FROM public.alo_now_order_requests r
+          JOIN public.alo_now_payment_states pay
+            ON pay.request_id = r.id
+          JOIN public.alo_now_merchant_acceptances m
+            ON m.request_id = r.id
+          WHERE $6::boolean
+            AND pay.shopify_order_id = $1
+            AND pay.phase = 'PAYMENT_CONFIRMED'
+            AND pay.payment_method = 'ONLINE'
+            AND r.archived_at IS NULL
+            AND r.workspace = $3
+            AND (
+              (
+                r.status = 'DRIVER_ACCEPTED'
+                AND r.driver_user_id IS NOT NULL
+                AND m.fulfillment_method = 'ASSIGNED_DRIVER'
+                AND m.assigned_driver_id::text =
+                    r.driver_user_id::text
+              )
+              OR (
+                r.status = 'CONTACTED'
+                AND r.driver_user_id IS NULL
+                AND m.fulfillment_method = 'INTERNAL_DELIVERY'
+              )
+            )
+            AND (
+              SELECT COUNT(*)
+              FROM public.alo_now_payment_states other
+              WHERE other.shopify_order_id = $1
+            ) = 1
+        ) binding ON TRUE
+        WHERE NOT $6::boolean
+           OR binding.id IS NOT NULL
         ON CONFLICT (shopify_order_id)
         DO UPDATE SET
           shopify_order_name =
@@ -179,7 +235,40 @@ export async function ensureAloNowDelivery(
                 THEN 'PENDING'
               ELSE 'NOT_REQUIRED'
             END,
+          assigned_driver_user_id =
+            COALESCE(
+              alo_now_deliveries.assigned_driver_user_id,
+              EXCLUDED.assigned_driver_user_id
+            ),
+          delivery_status =
+            CASE
+              WHEN alo_now_deliveries.delivery_status =
+                   'WAITING_FOR_DRIVER'
+               AND EXCLUDED.assigned_driver_user_id IS NOT NULL
+              THEN 'DRIVER_ASSIGNED'
+              ELSE alo_now_deliveries.delivery_status
+            END,
+          assigned_at =
+            COALESCE(
+              alo_now_deliveries.assigned_at,
+              EXCLUDED.assigned_at
+            ),
           updated_at = NOW()
+        WHERE NOT $6::boolean
+           OR (
+             alo_now_deliveries.fulfillment_workspace =
+               EXCLUDED.fulfillment_workspace
+             AND (
+               EXCLUDED.assigned_driver_user_id IS NULL
+               OR (
+                 alo_now_deliveries.assigned_driver_user_id IS NULL
+                 AND alo_now_deliveries.delivery_status =
+                     'WAITING_FOR_DRIVER'
+               )
+               OR alo_now_deliveries.assigned_driver_user_id =
+                  EXCLUDED.assigned_driver_user_id
+             )
+           )
         RETURNING
           id,
           shopify_order_id,
@@ -213,8 +302,13 @@ export async function ensureAloNowDelivery(
         fulfillmentWorkspace,
         requiresAgeCheck || ageRequirement !== "NONE",
         ageRequirement,
+        matchedAloNowRequest,
       ]
     );
+
+  if (result.rows.length !== 1) {
+    throw new Error("ALO_NOW_PAID_DELIVERY_BINDING_CONFLICT");
+  }
 
   return result.rows[0];
 }

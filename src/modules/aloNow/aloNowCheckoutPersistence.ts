@@ -75,6 +75,7 @@ export async function reserveAloNowCheckoutAttempt(
        ON pay.request_id = r.id
      WHERE r.id = $1
        AND r.workspace = 'AARAU'
+           AND r.archived_at IS NULL
        AND (
          (
            r.status = 'DRIVER_ACCEPTED'
@@ -107,7 +108,7 @@ export async function reserveAloNowCheckoutAttempt(
       )
       AND recovery_offer.subtotal_chf =
           r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf = 12.90
+      AND recovery_offer.delivery_fee_chf >= 12.90
       AND recovery_offer.extra_fee_chf >= 0
       AND recovery_offer.total_chf =
           recovery_offer.subtotal_chf
@@ -161,7 +162,8 @@ export async function reserveAloNowCheckoutAttempt(
                   WHERE newest.request_id = r.id
                 )
                AND mo.subtotal_chf = r.verified_subtotal_chf
-               AND mo.delivery_fee_chf = 12.90
+               AND mo.delivery_fee_chf >= 12.90
+               AND mo.extra_fee_chf >= 0
                AND mo.total_chf =
                    mo.subtotal_chf
                    + mo.delivery_fee_chf
@@ -239,6 +241,7 @@ export async function markAloNowCheckoutReady(
            ON pay.request_id = r.id
          WHERE r.id = $1
            AND r.workspace = 'AARAU'
+           AND r.archived_at IS NULL
            AND (
              (
                r.status = 'DRIVER_ACCEPTED'
@@ -271,7 +274,7 @@ export async function markAloNowCheckoutReady(
       )
       AND recovery_offer.subtotal_chf =
           r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf = 12.90
+      AND recovery_offer.delivery_fee_chf >= 12.90
       AND recovery_offer.extra_fee_chf >= 0
       AND recovery_offer.total_chf =
           recovery_offer.subtotal_chf
