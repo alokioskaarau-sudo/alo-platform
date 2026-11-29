@@ -1546,6 +1546,7 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
       FROM alo_now_order_requests r
       LEFT JOIN alo_now_payment_states p ON p.request_id = r.id
       WHERE r.id = $1 AND r.customer_status_token_hash = $2
+          AND r.archived_at IS NULL
       LIMIT 1
     `, [id, digest]);
     const row = result.rows[0];
