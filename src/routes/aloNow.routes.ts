@@ -3114,7 +3114,7 @@ aloNowRouter.post(
       const n=Number(francs)*100+Number(decimal.padEnd(2,"0"));
       return Number.isSafeInteger(n)?n:null;
     };
-    type Attempt={checkout_reference:string;status:string;draft_order_id:string|null;invoice_url:string|null;expected_total_chf:string};
+    type Attempt={checkout_reference:string;status:string;checkout_link_issued_at:string|null;draft_order_id:string|null;invoice_url:string|null;expected_total_chf:string};
     let reference:string|null=null;
     let draftId:string|null=null;
     let originalCents:number|null=null;
@@ -3159,6 +3159,7 @@ aloNowRouter.post(
       }
       const found=await client.query<Attempt>(`
         SELECT checkout_reference::text,status,draft_order_id,
+               checkout_link_issued_at::text,
                invoice_url,expected_total_chf::text
         FROM public.alo_now_checkout_attempts
         WHERE request_id=$1::uuid
@@ -3167,6 +3168,16 @@ aloNowRouter.post(
       `,[requestId]);
       const a=found.rows[0];
       const cents=a?moneyCents(a.expected_total_chf):null;
+      // ALO_NOW_V4096_CHECKOUT_HANDOFF
+      if(a?.checkout_link_issued_at){
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          ok:false,
+          checkoutReady:true,
+          error:"CHECKOUT_ALREADY_OPENED"
+        });
+      }
+
       if(!a || a.status!=="READY" ||
          !/^gid:\/\/shopify\/DraftOrder\/[1-9][0-9]*$/.test(a.draft_order_id??"") ||
          !a.invoice_url || !a.invoice_url.startsWith("https://") ||
@@ -3182,6 +3193,7 @@ aloNowRouter.post(
         SET status='CREATING'
         WHERE request_id=$1::uuid AND checkout_reference=$2::uuid
           AND status='READY'
+          AND checkout_link_issued_at IS NULL
         RETURNING request_id
       `,[requestId,reference]);
       if(gate.rowCount!==1)throw new Error("COUPON_GATE_CONFLICT");
@@ -3269,7 +3281,19 @@ aloNowRouter.post(
         definitiveInvalid=JSON.stringify(updated)===JSON.stringify(draft);
         throw new Error("INVALID_DISCOUNT_CODE");
       }
-      const applied=updated.discountCodes;
+      if(JSON.stringify(updated)===JSON.stringify(draft)){
+         const existingSet=new Set(existing.map(
+           code=>String(code).toUpperCase()
+         ));
+         if(shopifyCodes.some(
+           code=>!existingSet.has(code.toUpperCase())
+         )){
+           definitiveInvalid=true;
+           throw new Error("INVALID_DISCOUNT_CODE");
+         }
+       }
+
+       const applied=updated.discountCodes;
       const appliedSet=Array.isArray(applied)?new Set(
         applied.map(c=>String(c).toUpperCase())):new Set<string>();
       const desiredSet=new Set(shopifyCodes.map(c=>c.toUpperCase()));
@@ -3368,13 +3392,52 @@ aloNowRouter.post(
         .update(token)
         .digest("hex");
 
-      const result = await db.query<{
+      const checkoutClient=await db.connect();
+
+      try{
+        await checkoutClient.query("BEGIN");
+        await checkoutClient.query(
+          "SET LOCAL lock_timeout='3s'"
+        );
+
+        const locked=await checkoutClient.query(`
+          SELECT r.id
+          FROM public.alo_now_order_requests r
+          JOIN public.alo_now_payment_states p
+            ON p.request_id=r.id
+          WHERE r.id=$1::uuid
+            AND r.customer_status_token_hash=$2
+            AND r.archived_at IS NULL
+            AND p.phase='AWAITING_PAYMENT'
+            AND p.shopify_order_id IS NULL
+          FOR UPDATE OF r,p
+        `,[requestId,tokenHash]);
+
+        if(locked.rowCount!==1){
+          return res.status(409).json({
+            ok:false,
+            error:"CHECKOUT_NOT_AVAILABLE"
+          });
+        }
+
+        await checkoutClient.query(`
+          SELECT checkout_reference
+          FROM public.alo_now_checkout_attempts
+          WHERE request_id=$1::uuid
+          ORDER BY created_at DESC,
+                   checkout_reference DESC
+          LIMIT 1
+          FOR UPDATE
+        `,[requestId]);
+
+      const result = await checkoutClient.query<{
         status: string;
         payment_phase: string | null;
         payment_method: string | null;
         checkout_status: string | null;
         invoice_url: string | null;
         draft_order_id: string | null;
+        checkout_link_issued_at: string | null;
         expected_total_chf: string | null;
       }>(`
         SELECT
@@ -3384,6 +3447,7 @@ aloNowRouter.post(
           a.status AS checkout_status,
           a.invoice_url,
           a.draft_order_id,
+          a.checkout_link_issued_at::text,
           a.expected_total_chf::text
         FROM public.alo_now_order_requests r
         LEFT JOIN public.alo_now_payment_states p
@@ -3394,6 +3458,7 @@ aloNowRouter.post(
             latest_attempt.status,
             latest_attempt.invoice_url,
             latest_attempt.draft_order_id,
+            latest_attempt.checkout_link_issued_at,
             latest_attempt.expected_total_chf
           FROM public.alo_now_checkout_attempts latest_attempt
           WHERE latest_attempt.request_id = r.id
@@ -3670,7 +3735,7 @@ aloNowRouter.post(
           ) throw new Error("DISCOUNT_TOTAL_NOT_VERIFIED");
 
           // Recheck readiness after the external network read.
-          const verified=await db.query(`
+          const verified=await checkoutClient.query(`
             SELECT a.request_id
             FROM public.alo_now_checkout_attempts a
             JOIN public.alo_now_order_requests r
@@ -3739,15 +3804,68 @@ aloNowRouter.post(
         }
       }
 
+      const couponMode=
+        process.env.ALO_NOW_CUSTOM_COUPONS_ENABLED==="true";
+
+      const release=
+        !couponMode || req.body?.releaseCheckout===true;
+
+      if(couponMode && release){
+
+        const requestedCodes=req.body?.expectedCodes;
+
+        if(!discountState ||
+           req.body?.expectedTotalCHF!==discountState.totalCHF ||
+           !Array.isArray(requestedCodes) ||
+           JSON.stringify(
+             requestedCodes.map(x=>String(x).toUpperCase()).sort()
+           )!==JSON.stringify(
+             [...discountState.appliedCodes].sort()
+           )){
+          return res.status(409).json({
+            ok:false,
+            error:"CHECKOUT_TOTAL_CHANGED"
+          });
+        }
+      }
+
+      if(release){
+
+        const issued=await checkoutClient.query(`
+          UPDATE public.alo_now_checkout_attempts
+          SET checkout_link_issued_at=
+            COALESCE(checkout_link_issued_at,NOW())
+          WHERE request_id=$1::uuid
+            AND draft_order_id=$2
+            AND status='READY'
+            AND invoice_url=$3
+          RETURNING checkout_reference
+        `,[requestId,row.draft_order_id,row.invoice_url]);
+
+        if(issued.rowCount!==1){
+          throw new Error("CHECKOUT_RELEASE_CONFLICT");
+        }
+      }
+
+      await checkoutClient.query("COMMIT");
+
       return res.json({
         ...(discountState??{}),
-        ok: true,
+        ok:true,
         requestId,
-        checkoutAllowed: true,
-        checkoutUrl: row.invoice_url,
-        paymentConfirmed: false,
-        message: "Shopify-Zahlungsseite bereit."
+        checkoutAllowed:true,
+        checkoutLocked:
+          release || row.checkout_link_issued_at!==null,
+        checkoutPreview:!release,
+        ...(release?{checkoutUrl:row.invoice_url}:{}),
+        paymentConfirmed:false,
+        message:"Shopify-Zahlungsseite bereit."
       });
+
+      }finally{
+        await checkoutClient.query("ROLLBACK").catch(()=>{});
+        checkoutClient.release();
+      }
 
     } catch (error) {
       console.error(
