@@ -906,6 +906,292 @@ export default aloNowRouter;
 // ALO_NOW_ADMIN_REQUEST_LIST_V2816
 // Authenticated and role-restricted merchant inbox.
 // Read-only: no driver assignment, payment or delivery acceptance.
+
+// ALO_NOW_V4073_CANCEL_REQUEST
+// Archive unpaid requests after confirmed Shopify closure.
+// Paid orders and uncertain Shopify states are never removed.
+
+aloNowRouter.post(
+  "/admin/order-requests/:id/cancel",
+  requireStaffAuth,
+  async (req,res)=>{
+    res.setHeader("Cache-Control","no-store");
+
+    const staff=getStaffUser(res);
+    const role=String(staff.role??"").toUpperCase();
+
+    if(role!=="ADMIN" && role!=="MANAGER"){
+      return res.status(403).json({
+        ok:false,error:"FORBIDDEN"
+      });
+    }
+
+    const id=String(req.params.id??"");
+
+    if(!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)){
+      return res.status(400).json({
+        ok:false,error:"INVALID_REQUEST_ID"
+      });
+    }
+
+    const workspaces=role==="ADMIN"
+      ?["AARAU","OLTEN"]
+      :(staff.allowedWorkspaces??[]).filter(
+        (w:string)=>w==="AARAU"||w==="OLTEN"
+      );
+
+    const {db}=await import("../database/db.js");
+    const client=await db.connect();
+
+    try{
+
+      await client.query("BEGIN");
+      await client.query("SET LOCAL lock_timeout='3s'");
+      await client.query("SET LOCAL statement_timeout='10s'");
+
+      const result=await client.query(`
+        SELECT id,status,archived_at
+        FROM public.alo_now_order_requests
+        WHERE id=$1::uuid
+          AND workspace=ANY($2::text[])
+        FOR UPDATE
+      `,[id,workspaces]);
+
+      const request=result.rows[0];
+
+      if(!request){
+        await client.query("ROLLBACK");
+        return res.status(404).json({
+          ok:false,error:"REQUEST_NOT_FOUND"
+        });
+      }
+
+      if(request.archived_at){
+        await client.query("COMMIT");
+        return res.json({ok:true,archived:true});
+      }
+
+      if(![
+        "PENDING_REVIEW",
+        "CONTACTED",
+        "DRIVER_OFFERED",
+        "DRIVER_ACCEPTED",
+        "AWAITING_PAYMENT"
+      ].includes(request.status)){
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          ok:false,error:"ORDER_REQUIRES_SEPARATE_CANCELLATION"
+        });
+      }
+
+      const payments=await client.query(`
+        SELECT phase,shopify_order_id
+        FROM public.alo_now_payment_states
+        WHERE request_id=$1::uuid
+        FOR UPDATE
+      `,[id]);
+
+      if(payments.rows.some(payment=>
+        payment.shopify_order_id!=null ||
+        ![
+          "AWAITING_DRIVER",
+          "DRIVER_ACCEPTED",
+          "AWAITING_PAYMENT"
+        ].includes(payment.phase)
+      )){
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          ok:false,error:"PAYMENT_REQUIRES_REVIEW"
+        });
+      }
+
+      const attempts=await client.query(`
+        SELECT status,draft_order_id,checkout_reference::text
+        FROM public.alo_now_checkout_attempts
+        WHERE request_id=$1::uuid
+        FOR UPDATE
+      `,[id]);
+
+      // ALO_NOW_V4076_CENTRAL_CANCEL
+      if(attempts.rows.length>1){
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          ok:false,error:"CHECKOUT_REVIEW_REQUIRED"
+        });
+      }
+
+      if(attempts.rows.length===1){
+
+        const attempt=attempts.rows[0];
+        const draftId=String(attempt.draft_order_id??"");
+
+        if(
+          attempt.status!=="READY" ||
+          payments.rows.length!==1 ||
+          payments.rows[0].phase!=="AWAITING_PAYMENT" ||
+          !/^gid:\/\/shopify\/DraftOrder\/[1-9][0-9]*$/.test(draftId)
+        ){
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            ok:false,error:"CHECKOUT_REVIEW_REQUIRED"
+          });
+        }
+
+        const accessToken=await getCheckoutShopifyTokenV3062();
+
+        const rawShop=aloNowCheckoutEnvV3062.shopify.shop
+          .replace(/^https?:\/\//,"")
+          .replace(/\/$/,"");
+
+        const domain=rawShop.endsWith(".myshopify.com")
+          ?rawShop:rawShop+".myshopify.com";
+
+        if(!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(domain)){
+          throw new Error("INVALID_SHOP");
+        }
+
+        const gql=async(
+          query:string,
+          variables:Record<string,unknown>
+        )=>{
+
+          const response=await fetch(
+            `https://${domain}/admin/api/2026-07/graphql.json`,
+            {
+              method:"POST",
+              headers:{
+                "Content-Type":"application/json",
+                "X-Shopify-Access-Token":accessToken
+              },
+              body:JSON.stringify({query,variables}),
+              signal:AbortSignal.timeout(12000)
+            }
+          );
+
+          if(!response.ok)
+            throw new Error("SHOPIFY_HTTP_"+response.status);
+
+          const result=await response.json();
+
+          if(result.errors?.length || !result.data)
+            throw new Error("SHOPIFY_GRAPHQL_ERROR");
+
+          return result.data;
+        };
+
+        const before=await gql(`
+          query CancelCheck($id:ID!){
+            draftOrder(id:$id){
+              id status order{id}
+              customAttributes{key value}
+            }
+          }
+        `,{id:draftId});
+
+        const draft=before.draftOrder;
+
+        if(!draft ||
+           draft.id!==draftId ||
+           draft.status!=="OPEN" ||
+           draft.order ||
+           !Array.isArray(draft.customAttributes)){
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            ok:false,error:"SHOPIFY_DRAFT_REQUIRES_REVIEW"
+          });
+        }
+
+        const attrs=draft.customAttributes as {
+          key:string;value:string
+        }[];
+
+        const requestAttrs=attrs.filter(
+          a=>a.key==="alo_now_request_id"
+        );
+
+        const checkoutAttrs=attrs.filter(
+          a=>a.key==="alo_now_checkout_reference"
+        );
+
+        if(requestAttrs.length!==1 ||
+           requestAttrs[0].value!==id ||
+           checkoutAttrs.length!==1 ||
+           checkoutAttrs[0].value!==attempt.checkout_reference){
+          throw new Error("DRAFT_IDENTITY_MISMATCH");
+        }
+
+        const deleted=await gql(`
+          mutation CancelDraft($input:DraftOrderDeleteInput!){
+            draftOrderDelete(input:$input){
+              deletedId
+              userErrors{field message}
+            }
+          }
+        `,{input:{id:draftId}});
+
+        const result=deleted.draftOrderDelete;
+
+        if(!result ||
+           !Array.isArray(result.userErrors) ||
+           result.userErrors.length!==0 ||
+           result.deletedId!==draftId){
+          throw new Error("SHOPIFY_DELETE_NOT_CONFIRMED");
+        }
+
+        const after=await gql(`
+          query VerifyDeleted($id:ID!){
+            draftOrder(id:$id){id status order{id}}
+          }
+        `,{id:draftId});
+
+        if(after.draftOrder!==null){
+          throw new Error("SHOPIFY_DRAFT_STILL_EXISTS");
+        }
+
+        console.log("ALO_NOW_V4076_DRAFT_CLOSED",id);
+      }
+
+      const update=await client.query(`
+        UPDATE public.alo_now_order_requests
+        SET archived_at=NOW(),
+            archived_by=$2,
+            archive_reason='ADMIN_CLOSED',
+            updated_at=NOW()
+        WHERE id=$1::uuid
+          AND archived_at IS NULL
+        RETURNING id
+      `,[id,String(staff.id)]);
+
+      if(update.rowCount!==1)
+        throw new Error("ARCHIVE_CONFLICT");
+
+      await client.query("COMMIT");
+
+      return res.json({
+        ok:true,
+        archived:true,
+        requestId:id
+      });
+
+    }catch(error){
+
+      await client.query("ROLLBACK").catch(()=>{});
+
+      console.error(
+        "ALO NOW V4073 CANCEL",
+        error instanceof Error?error.message:"UNKNOWN"
+      );
+
+      return res.status(503).json({
+        ok:false,error:"CANCELLATION_UNAVAILABLE"
+      });
+
+    }finally{
+      client.release();
+    }
+  }
+);
+
 aloNowRouter.get(
   "/admin/order-requests",
   requireStaffAuth,
