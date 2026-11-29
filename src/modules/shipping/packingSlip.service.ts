@@ -1,3 +1,8 @@
+// ALO_V3962_UNICODE_FONTS
+import aloFontkitV3962 from "@pdf-lib/fontkit";
+import { readFile as aloReadFontV3962 } from "node:fs/promises";
+import { resolve as aloResolveFontV3962 } from "node:path";
+
 import {
   readFile,
 } from "node:fs/promises";
@@ -13,7 +18,6 @@ import {
 
 import {
   PDFDocument,
-  StandardFonts,
   rgb,
   type PDFFont,
   type PDFPage,
@@ -313,15 +317,28 @@ export async function createPackingSlipPdf(
 ): Promise<string> {
   const pdf =
     await PDFDocument.create();
+  pdf.registerFontkit(aloFontkitV3962);
 
   const regular =
     await pdf.embedFont(
-      StandardFonts.Helvetica
+      await aloReadFontV3962(
+        aloResolveFontV3962(
+          process.cwd(),
+          "assets/fonts/NotoSans-Regular.ttf"
+        )
+      ),
+      { subset: true }
     );
 
   const bold =
     await pdf.embedFont(
-      StandardFonts.HelveticaBold
+      await aloReadFontV3962(
+        aloResolveFontV3962(
+          process.cwd(),
+          "assets/fonts/NotoSans-Bold.ttf"
+        )
+      ),
+      { subset: true }
     );
 
   const currentDir =
