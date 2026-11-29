@@ -102,6 +102,44 @@ export async function createAloNowShopifyDraftLiveV3060C(
     );
 
     if (!parsed.ok) {
+
+      // V4019: diagnostics without customer details,
+      // payment URLs or authentication credentials.
+      if (parsed.reason === "DRAFT_USER_ERRORS") {
+        const response = payload as {
+          data?: {
+            draftOrderCreate?: {
+              userErrors?: Array<{
+                field?: string[];
+                message?: string;
+              }>;
+            };
+          };
+        };
+
+        const errors =
+          response.data?.draftOrderCreate?.userErrors;
+
+        console.error(
+          "ALO_NOW_V4019_DRAFT_VALIDATION",
+          Array.isArray(errors)
+            ? errors.map(error => ({
+                field: error.field ?? [],
+                messageCategory:
+                  /phone/i.test(error.message ?? "")
+                    ? "PHONE_VALIDATION"
+                    : /email/i.test(error.message ?? "")
+                      ? "EMAIL_VALIDATION"
+                      : /address/i.test(error.message ?? "")
+                        ? "ADDRESS_VALIDATION"
+                        : /inventory|stock/i.test(error.message ?? "")
+                          ? "INVENTORY_VALIDATION"
+                          : "OTHER_VALIDATION"
+              }))
+            : []
+        );
+      }
+
       return {
         ok: false,
         reason: parsed.reason,

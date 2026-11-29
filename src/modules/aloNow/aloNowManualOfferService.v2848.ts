@@ -67,6 +67,7 @@ export async function createAloNowManualOfferV2848(input: {
              (verified_at IS NOT NULL) AS cart_verified
       FROM alo_now_order_requests
       WHERE id = $1 AND workspace = ANY($2::text[])
+        AND archived_at IS NULL
       FOR UPDATE
     `, [input.requestId, workspaces]);
 

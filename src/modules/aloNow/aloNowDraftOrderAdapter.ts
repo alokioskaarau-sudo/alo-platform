@@ -141,13 +141,26 @@ export function buildAloNowDraftGraphqlRequest(input:DraftInput) {
     };
   }
 
+  // V4026_SHOPIFY_SHIPPING_PHONE
+  // Verified with Shopify draftOrderCalculate:
+  // top-level phone rejected; shippingAddress.phone accepted.
+  const {phone, ...shopifyInput} = preparedInput;
+
   return {
     query:ALO_NOW_DRAFT_CREATE_MUTATION,
     variables:{
       input:{
-        ...preparedInput,
+        ...shopifyInput,
+        ...(shopifyInput.shippingAddress && phone
+          ? {
+              shippingAddress: {
+                ...shopifyInput.shippingAddress,
+                phone
+              }
+            }
+          : {}),
         acceptAutomaticDiscounts:false,
-        allowDiscountCodesInCheckout:false
+        allowDiscountCodesInCheckout:true
       }
     }
   };

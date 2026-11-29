@@ -767,6 +767,22 @@ aloNowRouter.post("/order-requests", async (req, res) => {
     if (!result.rows[0]) {
       return res.status(409).json({ ok: false, error: "REQUEST_ID_ALREADY_USED" });
     }
+    // V4020_ADMIN_REQUEST_PUSH
+    try {
+      const {sendAloNowAdminRequestPushV4020} =
+        await import("../modules/aloNow/aloNowAdminRequestPush.v4020.js");
+
+      const report = await sendAloNowAdminRequestPushV4020(
+        result.rows[0].id,
+        workspace,
+        quote.status === "MANUAL_APPROVAL"
+      );
+
+      console.info("ALO_NOW_ADMIN_REQUEST_PUSH", report);
+    } catch {
+      console.error("ALO_NOW_ADMIN_REQUEST_PUSH_FAILED");
+    }
+
     // V3905_STANDARD_DRIVER: send after committed, idempotent request creation.
     if (quote.status === "STANDARD") {
       try {
@@ -1393,6 +1409,7 @@ aloNowRouter.post(
 
     const client = await db.connect();
     let inTransaction = false;
+    let releasedV4020 = false;
 
     try {
       await client.query("BEGIN");
@@ -1412,6 +1429,7 @@ aloNowRouter.post(
         FROM alo_now_order_requests
         WHERE id = $1
           AND customer_status_token_hash = $2
+          AND archived_at IS NULL
         FOR UPDATE
       `, [requestId, digest]);
 
@@ -1486,8 +1504,132 @@ aloNowRouter.post(
           AND status = 'OFFERED'
       `, [offerId, requestId, version, nextStatus]);
 
+      // V4020_MANUAL_AUTO_CHECKOUT
+      let paymentCreated = false;
+
+      if (decision === "ACCEPT") {
+
+        const eligible = await client.query(`
+          SELECT o.created_by_staff_user_id::text AS staff_id
+          FROM public.alo_now_order_requests r
+          JOIN public.alo_now_manual_offers o
+            ON o.request_id = r.id
+          JOIN public.staff_users u
+            ON u.id::text = o.created_by_staff_user_id::text
+          WHERE r.id = $1::uuid
+            AND r.archived_at IS NULL
+            AND r.workspace = 'AARAU'
+            AND r.quote_status = 'MANUAL_APPROVAL'
+            AND r.status = 'CONTACTED'
+            AND r.driver_user_id IS NULL
+            AND r.delivery_contact IS NOT NULL
+            AND r.verified_at IS NOT NULL
+            AND r.verified_subtotal_chf > 0
+            AND o.id = $2::uuid
+            AND o.version = $3
+            AND o.status = 'ACCEPTED'
+            AND o.version = (
+              SELECT MAX(latest.version)
+              FROM public.alo_now_manual_offers latest
+              WHERE latest.request_id = r.id
+            )
+            AND o.subtotal_chf = r.verified_subtotal_chf
+            AND o.delivery_fee_chf >= 12.90
+            AND o.extra_fee_chf >= 0
+            AND o.total_chf = o.subtotal_chf
+                + o.delivery_fee_chf + o.extra_fee_chf
+            AND u.active = TRUE
+            AND (
+              u.role = 'ADMIN'
+              OR (
+                u.role = 'MANAGER'
+                AND u.allowed_workspaces ? r.workspace
+              )
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.alo_now_merchant_acceptances m
+              WHERE m.request_id = r.id
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.alo_now_checkout_attempts a
+              WHERE a.request_id = r.id
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.alo_now_payment_states pay
+              WHERE pay.request_id = r.id
+                AND (
+                  pay.phase NOT IN (
+                    'AWAITING_DRIVER', 'DRIVER_ACCEPTED'
+                  )
+                  OR pay.payment_method IS NOT NULL
+                  OR pay.shopify_order_id IS NOT NULL
+                )
+            )
+        `, [requestId, offerId, version]);
+
+        if (eligible.rowCount !== 1) {
+          throw new Error("MANUAL_CAPACITY_NOT_ELIGIBLE");
+        }
+
+        const staffId = eligible.rows[0].staff_id;
+
+        await client.query(`
+          INSERT INTO public.alo_now_merchant_acceptances (
+            request_id,
+            fulfillment_method,
+            assigned_driver_id,
+            accepted_by,
+            capacity_confirmed_at,
+            capacity_confirmed_until
+          )
+          VALUES (
+            $1, 'INTERNAL_DELIVERY', NULL, $2,
+            NOW(), NOW() + INTERVAL '15 minutes'
+          )
+        `, [requestId, staffId]);
+
+        const payment = await client.query(`
+          UPDATE public.alo_now_payment_states
+          SET phase = 'AWAITING_PAYMENT',
+              payment_method = 'ONLINE',
+              version = version + 1,
+              updated_at = NOW()
+          WHERE request_id = $1
+            AND phase IN (
+              'AWAITING_DRIVER', 'DRIVER_ACCEPTED'
+            )
+            AND payment_method IS NULL
+            AND shopify_order_id IS NULL
+          RETURNING request_id
+        `, [requestId]);
+
+        if (payment.rowCount === 0) {
+          const {randomUUID} = await import("node:crypto");
+
+          await client.query(`
+            INSERT INTO public.alo_now_payment_states (
+              id, request_id, phase, payment_method
+            )
+            VALUES ($1,$2,'AWAITING_PAYMENT','ONLINE')
+          `, [randomUUID(), requestId]);
+        }
+
+        paymentCreated = true;
+      }
+
       await client.query("COMMIT");
       inTransaction = false;
+
+      // Never hold a database connection while preparing Shopify.
+      client.release();
+      releasedV4020 = true;
+
+      const checkout = paymentCreated
+        ? await prepareCheckoutAfterClaimV3590(requestId)
+        : {attempted:false,prepared:false};
 
       return res.status(200).json({
         ok: true,
@@ -1495,8 +1637,9 @@ aloNowRouter.post(
         offerId,
         version,
         status: nextStatus,
-        checkoutAllowed: false,
-        paymentCreated: false
+        checkoutAllowed: checkout.prepared,
+        checkoutPrepared: checkout.prepared,
+        paymentCreated
       });
     } catch (error) {
       if (inTransaction) {
@@ -1514,7 +1657,7 @@ aloNowRouter.post(
         checkoutAllowed: false
       });
     } finally {
-      client.release();
+      if (!releasedV4020) client.release();
     }
   }
 );
@@ -1683,31 +1826,7 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
                     AND mi.assigned_driver_id IS NULL
                     AND btrim(mi.accepted_by) <> ''
                     AND mi.capacity_confirmed_at <= NOW()
-                    AND (mi.capacity_confirmed_until > NOW() OR (
-  r.status = 'CONTACTED'
-  AND r.quote_status = 'MANUAL_APPROVAL'
-  AND r.driver_user_id IS NULL
-  AND r.verified_at IS NOT NULL
-  AND EXISTS (
-    SELECT 1
-    FROM public.alo_now_manual_offers recovery_offer
-    WHERE recovery_offer.request_id = r.id
-      AND recovery_offer.status = 'ACCEPTED'
-      AND recovery_offer.version = (
-        SELECT MAX(recovery_latest.version)
-        FROM public.alo_now_manual_offers recovery_latest
-        WHERE recovery_latest.request_id = r.id
-      )
-      AND recovery_offer.subtotal_chf =
-          r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf >= 12.90
-      AND recovery_offer.extra_fee_chf >= 0
-      AND recovery_offer.total_chf =
-          recovery_offer.subtotal_chf
-          + recovery_offer.delivery_fee_chf
-          + recovery_offer.extra_fee_chf
-  )
-))
+                    AND mi.capacity_confirmed_until > NOW()
                 )
               )
             )
@@ -1716,31 +1835,6 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
               FROM public.alo_now_merchant_acceptances m
               WHERE m.request_id = r.id
                 AND m.capacity_confirmed_until <= NOW()
-AND NOT (
-  r.status = 'CONTACTED'
-  AND r.quote_status = 'MANUAL_APPROVAL'
-  AND r.driver_user_id IS NULL
-  AND r.verified_at IS NOT NULL
-  AND EXISTS (
-    SELECT 1
-    FROM public.alo_now_manual_offers recovery_offer
-    WHERE recovery_offer.request_id = r.id
-      AND recovery_offer.status = 'ACCEPTED'
-      AND recovery_offer.version = (
-        SELECT MAX(recovery_latest.version)
-        FROM public.alo_now_manual_offers recovery_latest
-        WHERE recovery_latest.request_id = r.id
-      )
-      AND recovery_offer.subtotal_chf =
-          r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf >= 12.90
-      AND recovery_offer.extra_fee_chf >= 0
-      AND recovery_offer.total_chf =
-          recovery_offer.subtotal_chf
-          + recovery_offer.delivery_fee_chf
-          + recovery_offer.extra_fee_chf
-  )
-)
             )
             AND p.phase = 'AWAITING_PAYMENT'
             AND p.payment_method = 'ONLINE'
@@ -1882,6 +1976,18 @@ AND NOT (
         customerFulfillmentV3730?.packingProgress ?? null,
       deliveryStatus:
         customerFulfillmentV3730?.deliveryStatus ?? null,
+      customerStage:
+        customerFulfillmentV3730 !== null
+          ? 'PAYMENT_RECEIVED'
+          : status === 'EXPIRED'
+            ? 'RESERVATION_EXPIRED'
+            : checkoutReadyV3583
+              ? 'WAITING_FOR_CHECKOUT'
+              : row.payment_phase === 'AWAITING_PAYMENT'
+                ? 'PAYMENT_REVIEW'
+                : status === 'DRIVER_ACCEPTED'
+                  ? 'DRIVER_FOUND'
+                  : undefined,
       message, checkoutAllowed: checkoutReadyV3583,
       reservationExpiresAt: expiryMs === null ? null : new Date(expiryMs).toISOString()
     });
@@ -2750,6 +2856,7 @@ aloNowRouter.post(
           LIMIT 1
         ) a ON TRUE
         WHERE r.id = $1
+          AND r.archived_at IS NULL
           -- V3582_CHECKOUT_RESERVATION_GUARD
           AND (
             (
@@ -2768,31 +2875,7 @@ aloNowRouter.post(
                   AND mi.assigned_driver_id IS NULL
                   AND btrim(mi.accepted_by) <> ''
                   AND mi.capacity_confirmed_at <= NOW()
-                  AND (mi.capacity_confirmed_until > NOW() OR (
-  r.status = 'CONTACTED'
-  AND r.quote_status = 'MANUAL_APPROVAL'
-  AND r.driver_user_id IS NULL
-  AND r.verified_at IS NOT NULL
-  AND EXISTS (
-    SELECT 1
-    FROM public.alo_now_manual_offers recovery_offer
-    WHERE recovery_offer.request_id = r.id
-      AND recovery_offer.status = 'ACCEPTED'
-      AND recovery_offer.version = (
-        SELECT MAX(recovery_latest.version)
-        FROM public.alo_now_manual_offers recovery_latest
-        WHERE recovery_latest.request_id = r.id
-      )
-      AND recovery_offer.subtotal_chf =
-          r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf >= 12.90
-      AND recovery_offer.extra_fee_chf >= 0
-      AND recovery_offer.total_chf =
-          recovery_offer.subtotal_chf
-          + recovery_offer.delivery_fee_chf
-          + recovery_offer.extra_fee_chf
-  )
-))
+                  AND mi.capacity_confirmed_until > NOW()
               )
             )
           )
@@ -2801,31 +2884,6 @@ aloNowRouter.post(
             FROM public.alo_now_merchant_acceptances merchant
             WHERE merchant.request_id = r.id
               AND merchant.capacity_confirmed_until <= NOW()
-AND NOT (
-  r.status = 'CONTACTED'
-  AND r.quote_status = 'MANUAL_APPROVAL'
-  AND r.driver_user_id IS NULL
-  AND r.verified_at IS NOT NULL
-  AND EXISTS (
-    SELECT 1
-    FROM public.alo_now_manual_offers recovery_offer
-    WHERE recovery_offer.request_id = r.id
-      AND recovery_offer.status = 'ACCEPTED'
-      AND recovery_offer.version = (
-        SELECT MAX(recovery_latest.version)
-        FROM public.alo_now_manual_offers recovery_latest
-        WHERE recovery_latest.request_id = r.id
-      )
-      AND recovery_offer.subtotal_chf =
-          r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf >= 12.90
-      AND recovery_offer.extra_fee_chf >= 0
-      AND recovery_offer.total_chf =
-          recovery_offer.subtotal_chf
-          + recovery_offer.delivery_fee_chf
-          + recovery_offer.extra_fee_chf
-  )
-)
           )
           AND r.customer_status_token_hash = $2
           AND r.workspace = 'AARAU'
@@ -2882,31 +2940,7 @@ AND NOT (
                 WHERE m.request_id = r.id
                   AND m.fulfillment_method = 'INTERNAL_DELIVERY'
                   AND m.capacity_confirmed_at <= clock_timestamp()
-                  AND (m.capacity_confirmed_until > clock_timestamp() OR (
-  r.status = 'CONTACTED'
-  AND r.quote_status = 'MANUAL_APPROVAL'
-  AND r.driver_user_id IS NULL
-  AND r.verified_at IS NOT NULL
-  AND EXISTS (
-    SELECT 1
-    FROM public.alo_now_manual_offers recovery_offer
-    WHERE recovery_offer.request_id = r.id
-      AND recovery_offer.status = 'ACCEPTED'
-      AND recovery_offer.version = (
-        SELECT MAX(recovery_latest.version)
-        FROM public.alo_now_manual_offers recovery_latest
-        WHERE recovery_latest.request_id = r.id
-      )
-      AND recovery_offer.subtotal_chf =
-          r.verified_subtotal_chf
-      AND recovery_offer.delivery_fee_chf >= 12.90
-      AND recovery_offer.extra_fee_chf >= 0
-      AND recovery_offer.total_chf =
-          recovery_offer.subtotal_chf
-          + recovery_offer.delivery_fee_chf
-          + recovery_offer.extra_fee_chf
-  )
-))
+                  AND m.capacity_confirmed_until > clock_timestamp()
                   AND btrim(m.accepted_by) <> ''
                   AND m.assigned_driver_id IS NULL
               )
@@ -3147,6 +3181,7 @@ aloNowRouter.post(
         FROM public.alo_now_order_requests
         WHERE id = $1
           AND workspace = ANY($2::text[])
+          AND archived_at IS NULL
         FOR UPDATE
       `, [id, allowedWorkspaces]);
 
@@ -3320,7 +3355,7 @@ aloNowRouter.post(
         status: "CONTACTED",
         paymentPhase: "AWAITING_PAYMENT",
         amountCHF: offer.total_chf,
-        checkoutAllowed: false,
+        checkoutAllowed: checkoutV3590.prepared,
         checkoutPrepared: checkoutV3590.prepared
       });
     } catch (error) {

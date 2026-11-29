@@ -18,7 +18,9 @@ export async function sendAloNowDriverOfferPushV3562(
     WHERE p.active = TRUE
       AND d.approved = TRUE
       AND d.availability_status = 'ONLINE'
-      AND d.last_seen_at > NOW() - INTERVAL '3 minutes'
+      -- V4028_BACKGROUND_PUSH
+      -- Notification eligibility is not claim authorization.
+      AND d.last_seen_at > NOW() - INTERVAL '8 hours'
       AND (d.home_workspace = 'ONLINE' OR d.home_workspace = $1)
       AND EXISTS (
         SELECT 1 FROM public.alo_now_order_requests r
