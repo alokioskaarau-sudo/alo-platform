@@ -2788,6 +2788,261 @@ aloNowRouter.post(
   }
 );
 
+// ALO_NOW_V4051_DISCOUNT_API
+// V3918_CUSTOMER_COUPON: never create a second Shopify Draft Order.
+// Apply discount only to a ready, existing Draft Order BEFORE its invoice link is opened.
+aloNowRouter.post(
+  "/order-requests/:id/discount-code",
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (
+      process.env.ALO_NOW_CUSTOM_COUPONS_ENABLED !== "true" ||
+      process.env.ALO_NOW_CUSTOMER_CHECKOUT_LINK_ENABLED !== "true" ||
+      process.env.ALO_NOW_LIVE_DRAFT_CHECKOUT_ENABLED !== "true"
+    ) return res.status(503).json({ok:false,error:"CHECKOUT_NOT_RELEASED"});
+
+    const requestId=String(req.params.id??"");
+    const token=req.body?.statusToken;
+    // V3930_MULTI_COUPON: one atomic Shopify update for the complete code set.
+    // A shipping code can ONLY be the special server-configured test code.
+    const rawCodes:unknown=req.body?.codes ??
+      (typeof req.body?.code==="string"?[req.body.code]:null);
+    const requested=Array.isArray(rawCodes)?rawCodes:[];
+    const codes=requested.map(x=>typeof x==="string"?x.trim():"");
+    const uniqueCodes=new Set(codes.map(c=>c.toUpperCase()));
+    const wantsFreeShipping=false;
+    const shopifyCodes=codes;
+    if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId) ||
+        typeof token!=="string" || !/^[A-Za-z0-9_-]{43}$/.test(token) ||
+        codes.length<1 || codes.length>5 || uniqueCodes.size!==codes.length ||
+        !codes.every(c=>/^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/.test(c))) {
+      return res.status(400).json({ok:false,error:"INVALID_COUPON_REQUEST"});
+    }
+
+    const {createHash}=await import("node:crypto");
+    const {db}=await import("../database/db.js");
+    const tokenHash=createHash("sha256").update(token).digest("hex");
+    const moneyCents=(v:unknown):number|null=>{
+      if(typeof v!=="string" || !/^(0|[1-9][0-9]{0,7})(?:\.[0-9]{1,2})?$/.test(v))return null;
+      const [francs,decimal=""]=v.split(".");
+      const n=Number(francs)*100+Number(decimal.padEnd(2,"0"));
+      return Number.isSafeInteger(n)?n:null;
+    };
+    type Attempt={checkout_reference:string;status:string;draft_order_id:string|null;invoice_url:string|null;expected_total_chf:string};
+    let reference:string|null=null;
+    let draftId:string|null=null;
+    let originalCents:number|null=null;
+    let reserved=false;
+    const client=await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL lock_timeout='3s'");
+      await client.query("SET LOCAL statement_timeout='10s'");
+      const authorized=await client.query(`
+        SELECT r.status,r.driver_user_id,r.reservation_expires_at,
+               p.phase,p.payment_method,p.shopify_order_id,
+               r.quote_status,r.verified_at,
+               CASE WHEN r.quote_status='STANDARD' AND r.verified_at IS NOT NULL
+                   AND r.quoted_delivery_fee_chf=12.90 AND r.verified_subtotal_chf>0
+                 THEN r.verified_subtotal_chf+r.quoted_delivery_fee_chf
+                 WHEN r.quote_status='MANUAL_APPROVAL' AND r.verified_at IS NOT NULL THEN (
+                   SELECT o.total_chf FROM public.alo_now_manual_offers o
+                   WHERE o.request_id=r.id AND o.status='ACCEPTED'
+                     AND o.version=(SELECT MAX(v.version) FROM public.alo_now_manual_offers v WHERE v.request_id=r.id)
+                     AND o.subtotal_chf=r.verified_subtotal_chf AND o.delivery_fee_chf>=12.90 AND o.extra_fee_chf>=0
+                     AND o.total_chf=o.subtotal_chf+o.delivery_fee_chf+o.extra_fee_chf
+                 ) END::text AS agreed_total,
+               (r.status='DRIVER_ACCEPTED' AND r.driver_user_id IS NOT NULL AND r.reservation_expires_at>NOW()
+                 OR r.status='CONTACTED' AND r.quote_status='MANUAL_APPROVAL' AND r.driver_user_id IS NULL
+                 AND EXISTS(SELECT 1 FROM public.alo_now_merchant_acceptances m WHERE m.request_id=r.id
+                   AND m.fulfillment_method='INTERNAL_DELIVERY' AND m.assigned_driver_id IS NULL
+                   AND btrim(m.accepted_by)<>'' AND m.capacity_confirmed_at<=NOW() AND m.capacity_confirmed_until>NOW())) AS capacity_valid
+        FROM public.alo_now_order_requests r
+        JOIN public.alo_now_payment_states p ON p.request_id=r.id
+        WHERE r.id=$1::uuid
+          AND r.customer_status_token_hash=$2
+          AND r.archived_at IS NULL AND r.workspace='AARAU'
+        FOR UPDATE OF r,p
+      `,[requestId,tokenHash]);
+      const state=authorized.rows[0];
+      if (!state || state.capacity_valid!==true ||
+          state.phase!=="AWAITING_PAYMENT" || state.payment_method!=="ONLINE" ||
+          state.shopify_order_id!=null) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ok:false,error:"CUSTOMER_CHECKOUT_NOT_READY"});
+      }
+      const found=await client.query<Attempt>(`
+        SELECT checkout_reference::text,status,draft_order_id,
+               invoice_url,expected_total_chf::text
+        FROM public.alo_now_checkout_attempts
+        WHERE request_id=$1::uuid
+        ORDER BY created_at DESC,checkout_reference DESC LIMIT 1
+        FOR UPDATE
+      `,[requestId]);
+      const a=found.rows[0];
+      const cents=a?moneyCents(a.expected_total_chf):null;
+      if(!a || a.status!=="READY" ||
+         !/^gid:\/\/shopify\/DraftOrder\/[1-9][0-9]*$/.test(a.draft_order_id??"") ||
+         !a.invoice_url || !a.invoice_url.startsWith("https://") ||
+         cents===null || cents<=0 || cents!==moneyCents(state.agreed_total)) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ok:false,error:"DRAFT_NOT_READY"});
+      }
+      reference=a.checkout_reference;
+      draftId=a.draft_order_id;
+      originalCents=cents;
+      const gate=await client.query(`
+        UPDATE public.alo_now_checkout_attempts
+        SET status='CREATING'
+        WHERE request_id=$1::uuid AND checkout_reference=$2::uuid
+          AND status='READY'
+        RETURNING request_id
+      `,[requestId,reference]);
+      if(gate.rowCount!==1)throw new Error("COUPON_GATE_CONFLICT");
+      await client.query("COMMIT");
+      reserved=true;
+    } catch(error) {
+      await client.query("ROLLBACK").catch(()=>{});
+      console.error("V3918 COUPON LOCK FAILED",error instanceof Error?error.message:"UNKNOWN");
+      return res.status(503).json({ok:false,error:"COUPON_UNAVAILABLE"});
+    } finally { client.release(); }
+
+    // A DB CREATING gate temporarily prevents the customer from fetching
+    // an invoice link while Shopify updates the existing draft.
+    let completed=false;
+    let definitiveInvalid=false;
+    let totalCHF:string|undefined;
+    let discountCHF:string|undefined;
+    let newInvoiceUrl:string|undefined;
+    try {
+      const tokenValue=await getCheckoutShopifyTokenV3062();
+      const rawShop=aloNowCheckoutEnvV3062.shopify.shop
+        .replace(/^https?:\/\//,"").replace(/\/$/,"");
+      const domain=rawShop.endsWith(".myshopify.com")?rawShop:rawShop+".myshopify.com";
+      if(!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(domain))
+        throw new Error("INVALID_SHOP");
+      const gql=async (query:string,variables:Record<string,unknown>)=>{
+        const response=await fetch(`https://${domain}/admin/api/2026-07/graphql.json`,{
+          method:"POST",headers:{"Content-Type":"application/json","X-Shopify-Access-Token":tokenValue},
+          body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(14000)
+        });
+        if(!response.ok)throw new Error("SHOPIFY_HTTP_"+response.status);
+        const parsed:unknown=await response.json();
+        if(!parsed || typeof parsed!=="object")throw new Error("SHOPIFY_RESPONSE_INVALID");
+        const object=parsed as Record<string,unknown>;
+        if(Array.isArray(object.errors) && object.errors.length)throw new Error("SHOPIFY_GRAPHQL_ERRORS");
+        return object.data as Record<string,unknown>;
+      };
+      const fields=`id status discountCodes invoiceUrl
+        shippingLine { title originalPriceSet { shopMoney { amount currencyCode } } }
+        totalPriceSet { shopMoney { amount currencyCode } }
+        totalDiscountsSet { shopMoney { amount currencyCode } }`;
+      const info=await gql(`query AloNowCouponCurrent($id:ID!){draftOrder(id:$id){${fields}}}`,{id:draftId});
+      const draft=info?.draftOrder as Record<string,unknown>|null;
+      if(!draft || draft.id!==draftId || draft.status!=="OPEN")throw new Error("DRAFT_NOT_OPEN");
+      const existing=Array.isArray(draft.discountCodes)?draft.discountCodes:[];
+      // An already-applied set can be retained, but never silently removed.
+      // Shopify decides whether eligible product/order codes combine.
+      if(existing.some(x=>typeof x!=="string" ||
+        !shopifyCodes.some(c=>c.toUpperCase()===String(x).toUpperCase()))){
+        definitiveInvalid=true;
+        throw new Error("EXISTING_DISCOUNT_CANNOT_BE_REMOVED");
+      }
+      const shipping=draft.shippingLine as {
+        title?:string;originalPriceSet?:{shopMoney?:{amount?:string;currencyCode?:string}}
+      }|null;
+      const shippingCents=moneyCents(shipping?.originalPriceSet?.shopMoney?.amount);
+      if(shippingCents===null || shipping?.originalPriceSet?.shopMoney?.currencyCode!=="CHF")throw new Error("SHIPPING_PRICE_NOT_VERIFIED");
+      const baseCents=originalCents??0;
+      const input:Record<string,unknown>={
+        discountCodes:shopifyCodes,
+        allowDiscountCodesInCheckout:true,acceptAutomaticDiscounts:false
+      };
+      const mutation=await gql(`mutation AloNowApplyCustomerCoupon($id:ID!,$input:DraftOrderInput!){
+        draftOrderUpdate(id:$id,input:$input){draftOrder{${fields}} userErrors{field message}}
+      }`,{id:draftId,input});
+      const result=mutation?.draftOrderUpdate as Record<string,unknown>|null;
+      if(!result)throw new Error("SHOPIFY_COUPON_RESULT_MISSING");
+      const errors=result.userErrors;
+      if(Array.isArray(errors) && errors.length){
+        const again=await gql(`query VerifyCoupon($id:ID!){draftOrder(id:$id){${fields}}}`,{id:draftId});
+        definitiveInvalid=JSON.stringify(again?.draftOrder)===JSON.stringify(draft);
+        throw new Error("INVALID_SHOPIFY_DISCOUNT");
+      }
+      const updated=result.draftOrder as Record<string,unknown>|null;
+      if(!updated || updated.id!==draftId || updated.status!=="OPEN")throw new Error("DRAFT_UPDATE_INVALID");
+      const codes=updated.discountCodes;
+      const totalMoney=(updated.totalPriceSet as {shopMoney?:{amount?:string;currencyCode?:string}}|null)?.shopMoney;
+      const discountMoney=(updated.totalDiscountsSet as {shopMoney?:{amount?:string;currencyCode?:string}}|null)?.shopMoney;
+      const net=moneyCents(totalMoney?.amount);
+      const disc=moneyCents(discountMoney?.amount);
+      if (shopifyCodes.length>0 && net===baseCents && disc===0 &&
+          Array.isArray(updated.discountCodes) && updated.discountCodes.length===0) {
+        // Shopify explicitly ignored the invalid/ineligible coupon.
+        // Draft total and applied codes are unchanged: safe to reopen checkout.
+        definitiveInvalid=JSON.stringify(updated)===JSON.stringify(draft);
+        throw new Error("INVALID_DISCOUNT_CODE");
+      }
+      const applied=updated.discountCodes;
+      const appliedSet=Array.isArray(applied)?new Set(
+        applied.map(c=>String(c).toUpperCase())):new Set<string>();
+      const desiredSet=new Set(shopifyCodes.map(c=>c.toUpperCase()));
+      const shippingAfter=updated.shippingLine as {
+        originalPriceSet?:{shopMoney?:{amount?:string;currencyCode?:string}}
+      }|null;
+      const shippedCents=moneyCents(shippingAfter?.originalPriceSet?.shopMoney?.amount);
+      if(totalMoney?.currencyCode!=="CHF" || discountMoney?.currencyCode!=="CHF" ||
+         net===null||disc===null||originalCents===null||net<0||
+         (shopifyCodes.length>0&&disc<=0) ||
+         net+disc!==baseCents ||
+         appliedSet.size!==desiredSet.size ||
+         [...desiredSet].some(c=>!appliedSet.has(c)) ||
+         (shippedCents!==shippingCents ||
+           shippingAfter?.originalPriceSet?.shopMoney?.currencyCode!=="CHF")){
+        // An unsupported shipping code will not be treated as an applied code.
+        // Uncertain partial mutations are blocked until reconciliation.
+        throw new Error("SHOPIFY_COUPON_RECONCILE");
+      }
+      const url=updated.invoiceUrl;
+      if(typeof url!=="string"||url.length>2048)throw new Error("INVOICE_MISSING");
+      const parsedUrl=new URL(url);
+      if(parsedUrl.protocol!=="https:"||parsedUrl.username||parsedUrl.password)throw new Error("INVALID_INVOICE_URL");
+      newInvoiceUrl=url;
+      totalCHF=(net/100).toFixed(2);
+      discountCHF=(disc/100).toFixed(2);
+      completed=true;
+    } catch(error) {
+      console.error("V3918 COUPON SHOPIFY",error instanceof Error?error.message:"UNKNOWN");
+    }
+
+    if (!reserved||!reference)return res.status(503).json({ok:false,error:"COUPON_UNAVAILABLE"});
+    const finish=await db.connect();
+    try {
+      await finish.query("BEGIN");
+      // On uncertain Shopify outcomes keep RECONCILE to prevent stale-price checkout.
+      const status=completed||definitiveInvalid?"READY":"RECONCILE";
+      const update=await finish.query(`
+        UPDATE public.alo_now_checkout_attempts
+        SET status=$3,
+            invoice_url=CASE WHEN $4::text IS NOT NULL THEN $4 ELSE invoice_url END,
+            updated_at=NOW()
+        WHERE request_id=$1::uuid AND checkout_reference=$2::uuid
+          AND status='CREATING'
+        RETURNING request_id
+      `,[requestId,reference,status,newInvoiceUrl??null]);
+      if(update.rowCount!==1)throw new Error("COUPON_FINALIZE_CONFLICT");
+      await finish.query("COMMIT");
+    } catch(error) {
+      await finish.query("ROLLBACK").catch(()=>{});
+      console.error("V3918 COUPON FINALIZE",error instanceof Error?error.message:"UNKNOWN");
+      return res.status(503).json({ok:false,error:"COUPON_RECONCILIATION_REQUIRED"});
+    } finally {finish.release();}
+    if(!completed)return res.status(definitiveInvalid?422:503).json({ok:false,checkoutReady:definitiveInvalid,error:definitiveInvalid?"INVALID_DISCOUNT_CODE":"COUPON_RECONCILIATION_REQUIRED"});
+    return res.json({ok:true,checkoutReady:true,discountCHF,totalCHF,
+      appliedCodes:codes,freeShippingApplied:wantsFreeShipping});
+  }
+);
+
 aloNowRouter.post(
   "/order-requests/:id/checkout-link",
   async (req, res) => {
@@ -2833,13 +3088,17 @@ aloNowRouter.post(
         payment_method: string | null;
         checkout_status: string | null;
         invoice_url: string | null;
+        draft_order_id: string | null;
+        expected_total_chf: string | null;
       }>(`
         SELECT
           r.status,
           p.phase AS payment_phase,
           p.payment_method,
           a.status AS checkout_status,
-          a.invoice_url
+          a.invoice_url,
+          a.draft_order_id,
+          a.expected_total_chf::text
         FROM public.alo_now_order_requests r
         LEFT JOIN public.alo_now_payment_states p
           ON p.request_id = r.id
@@ -2848,6 +3107,7 @@ aloNowRouter.post(
           SELECT
             latest_attempt.status,
             latest_attempt.invoice_url,
+            latest_attempt.draft_order_id,
             latest_attempt.expected_total_chf
           FROM public.alo_now_checkout_attempts latest_attempt
           WHERE latest_attempt.request_id = r.id
@@ -3018,7 +3278,183 @@ aloNowRouter.post(
         });
       }
 
+
+      // ALO_NOW_V4054_DISCOUNT_HYDRATION
+      // Shopify is the authoritative source for applied discounts.
+      let discountState: {
+        appliedCodes: string[];
+        discountCHF: string;
+        totalCHF: string;
+      } | null = null;
+
+      if (
+        process.env.ALO_NOW_CUSTOM_COUPONS_ENABLED === "true"
+      ) {
+        try {
+          const draftId=row.draft_order_id;
+
+          if (
+            !draftId ||
+            !/^gid:\/\/shopify\/DraftOrder\/[1-9][0-9]*$/.test(draftId)
+          ) throw new Error("INVALID_DRAFT_ID");
+
+          const shopToken=await getCheckoutShopifyTokenV3062();
+
+          const rawShop=aloNowCheckoutEnvV3062.shopify.shop
+            .replace(/^https?:\/\//,"")
+            .replace(/\/$/,"");
+
+          const domain=rawShop.endsWith(".myshopify.com")
+            ?rawShop:rawShop+".myshopify.com";
+
+          if(!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(domain))
+            throw new Error("INVALID_SHOPIFY_DOMAIN");
+
+          const response=await fetch(
+            `https://${domain}/admin/api/2026-07/graphql.json`,
+            {
+              method:"POST",
+              headers:{
+                "Content-Type":"application/json",
+                "X-Shopify-Access-Token":shopToken
+              },
+              body:JSON.stringify({
+                query:`query AloNowDiscountState($id:ID!){
+                  draftOrder(id:$id){
+                    id
+                    status
+                    discountCodes
+                    invoiceUrl
+                    totalPriceSet{
+                      shopMoney{amount currencyCode}
+                    }
+                    totalDiscountsSet{
+                      shopMoney{amount currencyCode}
+                    }
+                  }
+                }`,
+                variables:{id:draftId}
+              }),
+              signal:AbortSignal.timeout(10000)
+            }
+          );
+
+          if(!response.ok)
+            throw new Error("SHOPIFY_DISCOUNT_READ_FAILED");
+
+          const payload=await response.json();
+
+          if(payload.errors?.length)
+            throw new Error("SHOPIFY_GRAPHQL_ERRORS");
+
+          const draft=payload.data?.draftOrder;
+
+          if(
+            !draft ||
+            draft.id!==draftId ||
+            draft.status!=="OPEN" ||
+            draft.invoiceUrl!==row.invoice_url
+          ) throw new Error("DRAFT_STATE_CHANGED");
+
+          const total=draft.totalPriceSet?.shopMoney;
+          const discount=draft.totalDiscountsSet?.shopMoney;
+
+          const cents=(value:unknown):number=>{
+            if(
+              typeof value!=="string" ||
+              !/^\d{1,8}(?:\.\d{1,2})?$/.test(value)
+            ) throw new Error("INVALID_MONEY");
+
+            return Math.round(Number(value)*100);
+          };
+
+          const net=cents(total?.amount);
+          const saved=cents(discount?.amount);
+          const original=cents(row.expected_total_chf);
+
+          if(
+            total?.currencyCode!=="CHF" ||
+            discount?.currencyCode!=="CHF" ||
+            net+saved!==original ||
+            !Array.isArray(draft.discountCodes) ||
+            draft.discountCodes.length>5 ||
+            !draft.discountCodes.every(
+              (code:unknown)=>typeof code==="string"
+            )
+          ) throw new Error("DISCOUNT_TOTAL_NOT_VERIFIED");
+
+          // Recheck readiness after the external network read.
+          const verified=await db.query(`
+            SELECT a.request_id
+            FROM public.alo_now_checkout_attempts a
+            JOIN public.alo_now_order_requests r
+              ON r.id=a.request_id
+            JOIN public.alo_now_payment_states p
+              ON p.request_id=r.id
+            WHERE a.request_id=$1::uuid
+              AND r.customer_status_token_hash=$2
+              AND r.archived_at IS NULL
+              AND a.draft_order_id=$3
+              AND a.status='READY'
+              AND a.invoice_url=$4
+              AND p.phase='AWAITING_PAYMENT'
+              AND p.payment_method='ONLINE'
+              AND p.shopify_order_id IS NULL
+              AND NOT EXISTS(
+                SELECT 1
+                FROM public.alo_now_merchant_acceptances m
+                WHERE m.request_id=r.id
+                  AND m.capacity_confirmed_until<=NOW()
+              )
+              AND (
+                (
+                  r.status='DRIVER_ACCEPTED'
+                  AND r.driver_user_id IS NOT NULL
+                  AND r.reservation_expires_at>NOW()
+                )
+                OR (
+                  r.status='CONTACTED'
+                  AND r.driver_user_id IS NULL
+                  AND EXISTS(
+                    SELECT 1
+                    FROM public.alo_now_merchant_acceptances m
+                    WHERE m.request_id=r.id
+                      AND m.fulfillment_method='INTERNAL_DELIVERY'
+                      AND m.assigned_driver_id IS NULL
+                      AND m.capacity_confirmed_at<=NOW()
+                      AND m.capacity_confirmed_until>NOW()
+                  )
+                )
+              )
+          `,[requestId,tokenHash,draftId,row.invoice_url]);
+
+          if(verified.rowCount!==1)
+            throw new Error("CHECKOUT_STATE_CHANGED");
+
+          discountState={
+            appliedCodes:draft.discountCodes.map(
+              (code:string)=>code.toUpperCase()
+            ),
+            discountCHF:(saved/100).toFixed(2),
+            totalCHF:(net/100).toFixed(2)
+          };
+
+        }catch(error){
+          console.error(
+            "ALO NOW V4054 DISCOUNT STATE",
+            error instanceof Error?error.message:"UNKNOWN"
+          );
+
+          return res.status(503).json({
+            ok:false,
+            checkoutAllowed:false,
+            error:"DISCOUNT_STATE_NOT_VERIFIED"
+          });
+        }
+      }
+
       return res.json({
+        ...(discountState??{}),
         ok: true,
         requestId,
         checkoutAllowed: true,
