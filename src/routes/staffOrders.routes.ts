@@ -1,3 +1,7 @@
+import {
+  db as dbV4132
+} from "../database/db.js";
+
 import { Router } from "express";
 import { PDFDocument } from "pdf-lib";
 import { db } from "../database/db.js";
@@ -1404,9 +1408,125 @@ router.post(
         });
       }
 
+      // ALO_NOW_V4132_PACK_OWNER
+      // ALO NOW self-packing belongs to the assigned driver.
+      // Normal shipping and pickup retain existing behavior.
+
+      const numericId = orderId.replace(
+        /^gid:\/\/shopify\/Order\//,
+        ""
+      );
+
+      if (!/^[1-9][0-9]*$/.test(numericId)) {
+        return res.status(400).json({
+          ok:false,
+          error:"INVALID_SHOPIFY_ORDER_ID"
+        });
+      }
+
+      const gid = `gid://shopify/Order/${numericId}`;
+
+      const deliveryGuard = await dbV4132.query(`
+        SELECT
+          delivery.assigned_driver_user_id::text AS driver_id,
+          delivery.delivery_status,
+          EXISTS (
+            SELECT 1
+            FROM public.alo_now_payment_states p
+            JOIN public.alo_now_order_requests r
+              ON r.id=p.request_id
+            WHERE p.shopify_order_id=delivery.shopify_order_id
+              AND p.phase='PAYMENT_CONFIRMED'
+              AND r.archived_at IS NULL
+          ) AS verified_paid
+        FROM public.alo_now_deliveries delivery
+        WHERE delivery.shopify_order_id IN ($1,$2)
+      `,[numericId,gid]);
+
+      if(deliveryGuard.rowCount! > 1){
+        return res.status(409).json({
+          ok:false,
+          error:"ALO_NOW_DELIVERY_IDENTITY_CONFLICT"
+        });
+      }
+
+      const delivery = deliveryGuard.rows[0];
+
+      if(delivery){
+
+        if(
+          delivery.driver_id !== String(staffUser.id)
+        ){
+          return res.status(403).json({
+            ok:false,
+            error:"ALO_NOW_PACK_DRIVER_REQUIRED"
+          });
+        }
+
+        if(!delivery.verified_paid){
+          return res.status(409).json({
+            ok:false,
+            error:"ALO_NOW_PAYMENT_NOT_CONFIRMED"
+          });
+        }
+
+        if(delivery.delivery_status !== "DRIVER_ASSIGNED"){
+          return res.status(409).json({
+            ok:false,
+            error:"ALO_NOW_NOT_PACKABLE"
+          });
+        }
+
+      }else{
+
+        // A verified ALO NOW request may exist before
+        // the operational delivery has been created.
+
+        const pending=await dbV4132.query(`
+          SELECT 1
+          FROM public.alo_now_payment_states
+          WHERE shopify_order_id IN ($1,$2)
+          LIMIT 1
+        `,[numericId,gid]);
+
+        if(pending.rowCount){
+          return res.status(409).json({
+            ok:false,
+            error:"ALO_NOW_DELIVERY_NOT_READY"
+          });
+        }
+      }
+
+      // ALO_NOW_V4137_CANONICAL_PACK_ID
+
+      const packWorkflowIdentity =
+        await dbV4132.query(`
+          SELECT shopify_order_id
+          FROM public.order_fulfillment_workflow
+          WHERE shopify_order_id IN ($1,$2)
+        `,[numericId,gid]);
+
+      if(packWorkflowIdentity.rowCount! > 1){
+        return res.status(409).json({
+          ok:false,
+          error:"PACK_WORKFLOW_IDENTITY_CONFLICT"
+        });
+      }
+
+      if(delivery && packWorkflowIdentity.rowCount !== 1){
+        return res.status(409).json({
+          ok:false,
+          error:"ALO_NOW_PACK_WORKFLOW_NOT_READY"
+        });
+      }
+
+      const packOrderId =
+        packWorkflowIdentity.rows[0]?.shopify_order_id
+        ?? orderId;
+
       const result =
         await claimOrderForPacking(
-          orderId,
+          packOrderId,
           staffUser.id
         );
 

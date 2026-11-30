@@ -96,6 +96,14 @@ export async function toAloNowAssignedDeliveryView(
     );
   }
 
+  return loadAloNowDeliveryDetailsV4129(delivery);
+}
+
+// ALO_NOW_V4129_OFFER_DETAILS
+
+async function loadAloNowDeliveryDetailsV4129(
+  delivery: AloNowDelivery
+) {
   const base =
     toAloNowAvailableDeliveryView(delivery);
 
@@ -161,7 +169,13 @@ export async function toAloNowAssignedDeliveryView(
       : null;
 
     const items: AloNowDriverDeliveryItemView[] =
-      (order.lineItems?.nodes ?? []).map(
+      (
+        order.lineItems?.nodes ??
+        order.lineItems?.edges?.map(
+          (edge: any) => edge?.node
+        ).filter(Boolean) ??
+        []
+      ).map(
         (lineItem: any) => ({
           name:
             cleanString(lineItem.name) ??
@@ -186,6 +200,14 @@ export async function toAloNowAssignedDeliveryView(
     return {
       ...base,
       detailsAvailable: true,
+      total_price: cleanString(
+        order.currentTotalPriceSet?.shopMoney?.amount ??
+        order.totalPriceSet?.shopMoney?.amount
+      ),
+      currency: cleanString(
+        order.currentTotalPriceSet?.shopMoney?.currencyCode ??
+        order.totalPriceSet?.shopMoney?.currencyCode
+      ),
       recipient,
       items,
       navigationAddress:
@@ -208,4 +230,76 @@ export async function toAloNowAssignedDeliveryView(
       navigationAddress: null,
     };
   }
+}
+
+// ALO_NOW_V4129_ELIGIBLE_DRIVER_PREVIEW
+// This helper is only used after the authenticated
+// available-delivery query has checked driver eligibility.
+
+const offerCacheV4129 = new Map<
+  string,
+  {
+    expires: number;
+    value: ReturnType<
+      typeof loadAloNowDeliveryDetailsV4129
+    >;
+  }
+>();
+
+export async function toAloNowOfferPreviewV4129(
+  delivery: AloNowDelivery
+) {
+  if (
+    delivery.delivery_status !== "WAITING_FOR_DRIVER" ||
+    delivery.assigned_driver_user_id !== null
+  ) {
+    return toAloNowAvailableDeliveryView(delivery);
+  }
+
+  const key=delivery.shopify_order_id;
+
+  const now=Date.now();
+
+  for(const [id,entry] of offerCacheV4129){
+    if(entry.expires<=now){
+      offerCacheV4129.delete(id);
+    }
+  }
+
+  let entry=offerCacheV4129.get(key);
+
+  if(!entry){
+
+    if(offerCacheV4129.size>=100){
+      const oldest=offerCacheV4129.keys().next().value;
+      if(oldest!==undefined){
+        offerCacheV4129.delete(oldest);
+      }
+    }
+
+    entry={
+      expires:now+30000,
+      value:loadAloNowDeliveryDetailsV4129(delivery)
+    };
+
+    offerCacheV4129.set(key,entry);
+  }
+
+  const details=await entry.value;
+
+  if(!details.detailsAvailable){
+    offerCacheV4129.delete(key);
+  }
+
+  return {
+    ...details,
+    ...toAloNowAvailableDeliveryView(delivery),
+
+    recipient:details.recipient
+      ? {
+          ...details.recipient,
+          phone:null
+        }
+      : null
+  };
 }

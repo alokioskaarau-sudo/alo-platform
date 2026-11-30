@@ -1,3 +1,7 @@
+import {
+  toAloNowOfferPreviewV4129
+} from "../modules/aloNow/aloNowDriverView.service.js";
+
 import { db as aloNowCheckoutPoolV3062 } from "../database/db.js";
 import { getShopifyAccessToken as getCheckoutShopifyTokenV3062 } from "../integrations/shopify/auth.js";
 import { env as aloNowCheckoutEnvV3062 } from "../config/env.js";
@@ -274,10 +278,26 @@ aloNowRouter.get(
           staffUser.id
         );
 
-      const deliveryViews =
+      // ALO_NOW_V4129_OFFER_DETAILS
+      const candidates = await Promise.all(
         deliveries.map(
-          toAloNowAvailableDeliveryView
+          toAloNowOfferPreviewV4129
+        )
+      );
+
+      // Check eligibility again after the Shopify fetch.
+      const stillAvailable =
+        await listAvailableAloNowDeliveriesForDriver(
+          staffUser.id
         );
+
+      const availableIds = new Set(
+        stillAvailable.map(d => d.shopify_order_id)
+      );
+
+      const deliveryViews = candidates.filter(
+        d => availableIds.has(d.orderId)
+      );
 
       return res.json({
         ok: true,

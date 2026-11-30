@@ -1,4 +1,8 @@
 import {
+  db as pushDbV4134
+} from "../../database/db.js";
+
+import {
   claimStaffPushEvent,
   getActiveStaffPushTokens,
   markStaffPushEventFailed,
@@ -50,8 +54,62 @@ export async function sendNewOrderStaffPush(
   }
 
   try {
-    const tokens =
+    // ALO_NOW_V4134_TARGETED_PAYMENT_PUSH
+
+    const deliveryResult =
+      await pushDbV4134.query(`
+        SELECT
+          assigned_driver_user_id::text AS driver_id,
+          fulfillment_workspace
+        FROM public.alo_now_deliveries
+        WHERE shopify_order_id=$1
+        LIMIT 1
+      `,[input.orderId]);
+
+    const aloDelivery=deliveryResult.rows[0];
+
+    const assignedDriverId=
+      aloDelivery?.driver_id ?? null;
+
+    let tokens =
       await getActiveStaffPushTokens();
+
+    if(aloDelivery){
+
+      if(assignedDriverId){
+
+        tokens=tokens.filter(
+          token=>String(token.staff_user_id)===assignedDriverId
+        );
+
+      }else{
+
+        const eligible=await pushDbV4134.query(`
+          SELECT d.staff_user_id::text AS driver_id
+          FROM public.alo_driver_profiles d
+          JOIN public.staff_users u
+            ON u.id=d.staff_user_id
+          WHERE u.active=TRUE
+            AND d.approved=TRUE
+            AND d.availability_status='ONLINE'
+            AND d.last_seen_at >
+              NOW()-INTERVAL '8 hours'
+            AND (
+              d.home_workspace='ONLINE'
+              OR d.home_workspace=$1
+            )
+        `,[aloDelivery.fulfillment_workspace]);
+
+        const ids=new Set(
+          eligible.rows.map(row=>row.driver_id)
+        );
+
+        tokens=tokens.filter(
+          token=>ids.has(String(token.staff_user_id))
+        );
+
+      }
+    }
 
     if (tokens.length === 0) {
       await markStaffPushEventFailed(
@@ -70,7 +128,11 @@ export async function sendNewOrderStaffPush(
       tokens.map((token: any) => ({
         to: token.expo_push_token,
         sound: "default",
-        title: "Neue Bestellung",
+        title: assignedDriverId
+          ? "ALO NOW · Zahlung eingegangen"
+          : aloDelivery
+          ? "ALO NOW · Neue Lieferung"
+          : "Neue Bestellung",
         body:
           `${input.orderName}` +
           moneyText(
@@ -82,6 +144,14 @@ export async function sendNewOrderStaffPush(
           orderId: input.orderId,
           orderName: input.orderName,
           screen: "order",
+          ...(aloDelivery
+            ? {
+                channel:"ALO_NOW",
+                purpose:assignedDriverId
+                  ? "PACK_ORDER"
+                  : "DELIVERY_AVAILABLE"
+              }
+            : {}),
         },
         priority: "high",
         channelId: "orders",
