@@ -48,7 +48,7 @@ export async function sendAloNowAdminRequestPushV4020(
   const tokens = result.rows
     .map(row => row.expo_push_token)
     .filter(token =>
-      /^(ExponentPushToken|ExpoPushToken)\\[.+\\]$/.test(token)
+      /^(ExponentPushToken|ExpoPushToken)\[.+\]$/.test(token)
     );
 
   let accepted = 0;

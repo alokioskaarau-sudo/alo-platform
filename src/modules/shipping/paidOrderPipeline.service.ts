@@ -173,6 +173,65 @@ export async function processPaidShopifyOrder(
       );
     }
 
+    // ALO_NOW_V4110_OPERATIONAL_FIRST
+    // Prepare the verified delivery before document processing.
+    const workflow =
+      await ensureOrderFulfillmentWorkflow(
+        order.id
+      );
+
+    const delivery =
+      await ensureAloNowDelivery(
+        order.id,
+        order.name,
+        "AARAU",
+        ageClassification.requiresAgeCheck,
+        ageClassification.ageRequirement,
+        aloNowPaymentMatchV3988 !== "NOT_ALO_NOW"
+      );
+
+
+    console.info("ALO_NOW_OPERATIONAL_READY_V4110", {
+      orderId:order.id,
+      deliveryStatus:delivery.delivery_status,
+      packStatus:workflow.pack_status
+    });
+
+    try {
+      const pushResult =
+        await sendNewOrderStaffPush({
+          orderId: order.id,
+          orderName: order.name,
+          totalAmount:
+            order?.currentTotalPriceSet
+              ?.shopMoney
+              ?.amount ??
+            order?.totalPriceSet
+              ?.shopMoney
+              ?.amount ??
+            null,
+          currency:
+            order?.currentTotalPriceSet
+              ?.shopMoney
+              ?.currencyCode ??
+            order?.totalPriceSet
+              ?.shopMoney
+              ?.currencyCode ??
+            null,
+        });
+
+      console.log(
+        `ALO NOW Staff Push: ${order.name}`,
+        pushResult
+      );
+    } catch (error) {
+      console.error(
+        `ALO NOW Staff Push fehlgeschlagen: ${order.name}`,
+        error
+      );
+    }
+
+
     const packingSlip =
       await createPackingSlipForOrder(
         order
@@ -213,54 +272,6 @@ export async function processPaidShopifyOrder(
         "HP7C4D8F71B318(HP Color Laser MFP 178 179)"
       );
 
-    const workflow =
-      await ensureOrderFulfillmentWorkflow(
-        order.id
-      );
-
-    const delivery =
-      await ensureAloNowDelivery(
-        order.id,
-        order.name,
-        "AARAU",
-        ageClassification.requiresAgeCheck,
-        ageClassification.ageRequirement,
-        aloNowPaymentMatchV3988 !== "NOT_ALO_NOW"
-      );
-
-    try {
-      const pushResult =
-        await sendNewOrderStaffPush({
-          orderId: order.id,
-          orderName: order.name,
-          totalAmount:
-            order?.currentTotalPriceSet
-              ?.shopMoney
-              ?.amount ??
-            order?.totalPriceSet
-              ?.shopMoney
-              ?.amount ??
-            null,
-          currency:
-            order?.currentTotalPriceSet
-              ?.shopMoney
-              ?.currencyCode ??
-            order?.totalPriceSet
-              ?.shopMoney
-              ?.currencyCode ??
-            null,
-        });
-
-      console.log(
-        `ALO NOW Staff Push: ${order.name}`,
-        pushResult
-      );
-    } catch (error) {
-      console.error(
-        `ALO NOW Staff Push fehlgeschlagen: ${order.name}`,
-        error
-      );
-    }
 
     console.log(
       `ALO NOW Pipeline bereit: ${order.name}`,
