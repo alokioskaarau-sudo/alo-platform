@@ -1,4 +1,12 @@
 import {
+  db as paymentDbV4144
+} from "../database/db.js";
+
+import {
+  getShopifyOrderById as getPaymentOrderV4144
+} from "../integrations/shopify/orders.js";
+
+import {
   toAloNowOfferPreviewV4129
 } from "../modules/aloNow/aloNowDriverView.service.js";
 
@@ -430,6 +438,179 @@ aloNowRouter.post(
         error:
           "ALO_NOW_DELIVERY_CLAIM_FAILED",
       });
+    }
+  }
+);
+
+
+
+// ALO_NOW_V4144_RESTORE_VERIFIED_PAYMENT_PREVIEW
+
+aloNowRouter.get(
+  "/deliveries/:orderId/payment-preview",
+  requireStaffAuth,
+  async (req,res)=>{
+    try{
+
+      const user=getStaffUser(res);
+
+      const raw=String(
+        req.params.orderId??""
+      ).trim();
+
+      const numeric=raw.replace(
+        /^gid:\/\/shopify\/Order\//,
+        ""
+      );
+
+      if(!/^[1-9][0-9]*$/.test(numeric)){
+        return res.status(400).json({
+          ok:false,
+          error:"INVALID_SHOPIFY_ORDER_ID"
+        });
+      }
+
+      const gid=`gid://shopify/Order/${numeric}`;
+
+      const result=await paymentDbV4144.query(`
+        SELECT
+          d.shopify_order_id,
+          d.shopify_order_name,
+          d.fulfillment_workspace,
+          d.assigned_driver_user_id::text AS driver_id
+        FROM public.alo_now_deliveries d
+        WHERE d.shopify_order_id IN ($1,$2)
+      `,[numeric,gid]);
+
+      if(result.rowCount!==1){
+        return res.status(404).json({
+          ok:false,
+          error:"ALO_NOW_DELIVERY_NOT_FOUND"
+        });
+      }
+
+      const delivery=result.rows[0];
+
+      if(delivery.driver_id!==String(user.id)){
+        return res.status(403).json({
+          ok:false,
+          error:"ALO_NOW_PAYMENT_ACCESS_DENIED"
+        });
+      }
+
+      const payment=await paymentDbV4144.query(`
+        SELECT
+          p.phase,
+          p.payment_method,
+          r.archived_at
+        FROM public.alo_now_payment_states p
+        JOIN public.alo_now_order_requests r
+          ON r.id=p.request_id
+        WHERE p.shopify_order_id IN ($1,$2)
+      `,[numeric,gid]);
+
+      const order=await getPaymentOrderV4144(gid);
+
+      if(!order || String(order.id)!==gid){
+        return res.status(404).json({
+          ok:false,
+          error:"SHOPIFY_ORDER_NOT_FOUND"
+        });
+      }
+
+      // Read the authoritative Shopify financial state.
+      // Never enable cash collection or mutate payments.
+
+      const financial=order as {
+        id?:string;
+        cancelledAt?:string|null;
+        displayFinancialStatus?:string;
+        totalOutstandingSet?:{
+          shopMoney?:{
+            amount?:string;
+            currencyCode?:string;
+          }
+        };
+        totalRefundedSet?:{
+          shopMoney?:{
+            amount?:string;
+            currencyCode?:string;
+          }
+        };
+      };
+
+      const outstanding=
+        financial.totalOutstandingSet?.shopMoney;
+
+      const refunded=
+        financial.totalRefundedSet?.shopMoney;
+
+      const zeroCHF=(value:unknown)=>{
+        if(!value || typeof value!=="object")
+          return false;
+
+        const v=value as {
+          amount?:string;
+          currencyCode?:string;
+        };
+
+        return v.currencyCode==="CHF" &&
+          typeof v.amount==="string" &&
+          /^0(?:\.0{1,2})?$/.test(v.amount);
+      };
+
+      const state=payment.rows[0];
+
+      const verified=
+        payment.rowCount===1 &&
+        state?.phase==="PAYMENT_CONFIRMED" &&
+        state?.payment_method==="ONLINE" &&
+        state?.archived_at===null &&
+        financial.cancelledAt===null &&
+        financial.displayFinancialStatus==="PAID" &&
+        zeroCHF(outstanding) &&
+        zeroCHF(refunded);
+
+      return res.json({
+        ok:true,
+        orderId:raw,
+        orderName:delivery.shopify_order_name,
+        workspace:delivery.fulfillment_workspace,
+        currency:"CHF",
+        dueRappen:0,
+        shopifyFinancialStatus:
+          financial.displayFinancialStatus??"UNKNOWN",
+
+        paymentMethod:"UNVERIFIED",
+
+        verifiedPaymentMethod:
+          verified?"ONLINE":"UNVERIFIED",
+
+        paymentEvidence:
+          verified
+            ?"ONLINE_PAYMENT_VERIFIED"
+            :"NOT_VERIFIED",
+
+        cashCollectionAllowed:false,
+        canConfirmPayment:false,
+
+        message:verified
+          ?"Online-Zahlung bestätigt"
+          :"Zahlung konnte nicht vollständig bestätigt werden"
+      });
+
+    }catch(error){
+
+      console.error(
+        "ALO_NOW_V4144_PAYMENT_PREVIEW_FAILED",
+        error
+      );
+
+      return res.status(500).json({
+        ok:false,
+        error:"ALO_NOW_PAYMENT_PREVIEW_FAILED"
+      });
+
     }
   }
 );
