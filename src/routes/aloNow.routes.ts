@@ -1,3 +1,4 @@
+import aloNowGpsRouter from "./aloNowGps.routes.js";
 import {
   db as paymentDbV4144
 } from "../database/db.js";
@@ -851,6 +852,11 @@ aloNowRouter.post(
           result.delivery,
         alreadyDelivered:
           result.alreadyDelivered,
+        shopifyFulfillmentStatus:
+          result.shopifyFulfillmentStatus,
+        workflow:
+          result.workflow,
+
       });
     } catch (error) {
       console.error(
@@ -2149,6 +2155,121 @@ aloNowRouter.post(
   }
 );
 
+
+// ALO_NOW_V4195_FINAL_BACKEND
+
+aloNowRouter.post(
+  "/order-requests/:id/driver-location",
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+    res.setHeader("Pragma","no-cache");
+
+    const id=String(req.params.id??"");
+    const token=req.body?.statusToken;
+
+    if(
+      !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ||
+      typeof token!=="string" ||
+      !/^[A-Za-z0-9_-]{43}$/.test(token)
+    ){
+      return res.status(400).json({
+        ok:false,
+        available:false,
+        error:"INVALID_STATUS_REQUEST"
+      });
+    }
+
+    if(
+      process.env.ALO_NOW_REQUESTS_ENABLED!=="true" ||
+      process.env.ALO_NOW_CUSTOMER_GPS_ENABLED!=="true"
+    ){
+      return res.status(503).json({
+        ok:false,
+        available:false
+      });
+    }
+
+    try{
+
+      const {createHash}=await import("node:crypto");
+
+      const {db}=await import(
+        "../database/db.js"
+      );
+
+      const {readAloNowCustomerGps}=await import(
+        "../modules/aloNow/aloNowCustomerGps.js"
+      );
+
+      const digest=createHash("sha256")
+        .update(token)
+        .digest("hex");
+
+      const result=await db.query<{
+        shopify_order_id:string
+      }>(`
+        SELECT p.shopify_order_id
+        FROM alo_now_order_requests r
+        JOIN alo_now_payment_states p
+          ON p.request_id=r.id
+        JOIN alo_now_deliveries d
+          ON d.shopify_order_id=p.shopify_order_id
+        WHERE r.id=$1::uuid
+          AND r.customer_status_token_hash=$2
+          AND r.archived_at IS NULL
+          AND p.phase='PAYMENT_CONFIRMED'
+          AND p.payment_method='ONLINE'
+          AND d.delivery_status='ON_THE_WAY'
+        LIMIT 2
+      `,[id,digest]);
+
+      if(result.rows.length!==1){
+        return res.status(404).json({
+          ok:false,
+          available:false
+        });
+      }
+
+      const gps=await readAloNowCustomerGps(
+        id,
+        result.rows[0].shopify_order_id
+      );
+
+      if(!gps){
+        return res.json({
+          ok:true,
+          available:false
+        });
+      }
+
+      return res.json({
+        ok:true,
+        available:true,
+        latitude:gps.latitude,
+        longitude:gps.longitude,
+        accuracyMeters:gps.accuracyMeters,
+        updatedAt:gps.updatedAt
+      });
+
+    }catch(error){
+
+      console.warn(
+        "ALO_NOW_CUSTOMER_LOCATION_FAILED",
+        error instanceof Error
+          ? error.name
+          : "UNKNOWN"
+      );
+
+      return res.status(503).json({
+        ok:false,
+        available:false
+      });
+
+    }
+  }
+);
+
 // ALO_V2702_CUSTOMER_REQUEST_STATUS
 // Exact opaque customer token, no customer address or items in response.
 aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
@@ -2375,6 +2496,7 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
     // may expose its packing and delivery progress.
     // Never expose the Shopify order ID or internal staff IDs.
     let customerFulfillmentV3730: null | {
+      shopifyOrderId: string;
       packStatus: string | null;
       deliveryStatus: string | null;
       packingProgress: {
@@ -2386,12 +2508,14 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
 
     if (row.payment_phase === 'PAYMENT_CONFIRMED') {
       const fulfillmentV3730 = await db.query<{
+        shopify_order_id: string;
         pack_status: string | null;
         delivery_status: string | null;
         expected: number;
         packed: number;
       }>(`
         SELECT
+          p.shopify_order_id,
           f.pack_status,
           d.delivery_status,
           COALESCE(items.expected, 0)::int AS expected,
@@ -2430,6 +2554,7 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
         );
 
         customerFulfillmentV3730 = {
+          shopifyOrderId: fulfillmentRow.shopify_order_id,
           packStatus: fulfillmentRow.pack_status,
           deliveryStatus: fulfillmentRow.delivery_status,
           packingProgress: expected > 0 ? {
@@ -2443,6 +2568,41 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
       }
     }
 
+
+    // ALO_NOW_V4184_CUSTOMER_GPS_BRIDGE
+
+    let gpsV4190:
+      import("../modules/aloNow/aloNowCustomerGps.js")
+        .CustomerGpsPosition | null=null;
+
+    if(
+      customerFulfillmentV3730?.deliveryStatus
+        ==="ON_THE_WAY"
+    ){
+
+      try{
+
+        const {readAloNowCustomerGps}=await import(
+          "../modules/aloNow/aloNowCustomerGps.js"
+        );
+
+        gpsV4190=await readAloNowCustomerGps(
+          id,
+          customerFulfillmentV3730.shopifyOrderId
+        );
+
+      }catch(error){
+
+        console.warn(
+          "CUSTOMER_GPS_UNAVAILABLE",
+          error instanceof Error
+            ? error.name
+            : "UNKNOWN"
+        );
+
+      }
+    }
+
     const message = status === 'DRIVER_OFFERED' ? 'Wir suchen einen verfügbaren Fahrer.' :
       status === 'DRIVER_ACCEPTED' ? 'Ein Fahrer hat deine Anfrage vorläufig angenommen. Noch keine Bestellung oder Zahlung.' :
       status === 'EXPIRED' ? 'Die Fahrerreservierung ist abgelaufen. Bitte beim Team nachfragen.' :
@@ -2453,6 +2613,8 @@ aloNowRouter.post('/order-requests/:id/status', async (req, res) => {
       ok: true, requestId: id, status,
       manualOffer,
       paymentConfirmed: customerFulfillmentV3730 !== null,
+      gpsAvailable: gpsV4190!==null,
+      gps: gpsV4190,
       paymentPhase: customerFulfillmentV3730
         ? 'PAYMENT_CONFIRMED'
         : row.payment_phase === 'AWAITING_PAYMENT'
@@ -4415,3 +4577,6 @@ aloNowRouter.post(
     }
   }
 );
+
+// ALO_NOW_V4161B_GPS_ROUTER
+aloNowRouter.use(aloNowGpsRouter);
