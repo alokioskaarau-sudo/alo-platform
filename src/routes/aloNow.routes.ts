@@ -3139,8 +3139,46 @@ aloNowRouter.get(
           c.status AS checkout_status,
           c.expected_total_chf,
           o.total_chf AS agreed_total_chf,
-          NULL::text AS shopify_order_id,
-          FALSE AS verified_paid,
+          p.shopify_order_id,
+
+          CASE
+            WHEN p.phase = 'PAYMENT_CONFIRMED'
+              AND p.payment_method = 'ONLINE'
+              AND p.shopify_order_id ~
+                  '^gid://shopify/Order/[1-9][0-9]*$'
+
+              AND EXISTS (
+
+                SELECT 1
+
+                FROM public.alo_now_deliveries d
+
+                JOIN public.order_fulfillment_workflow fw
+                  ON fw.shopify_order_id =
+                     d.shopify_order_id
+
+                WHERE d.shopify_order_id =
+                      p.shopify_order_id
+
+                  AND d.assigned_driver_user_id::text =
+                      $1::text
+
+                  AND d.fulfillment_workspace =
+                      r.workspace
+
+                  AND d.delivery_status IN (
+                    'DRIVER_ASSIGNED',
+                    'READY_FOR_PICKUP',
+                    'PICKED_UP',
+                    'ON_THE_WAY'
+                  )
+
+              )
+
+            THEN TRUE
+            ELSE FALSE
+
+          END AS verified_paid,
           (m.capacity_confirmed_until > NOW())
             AS reservation_active
         FROM public.alo_now_order_requests r
@@ -3164,10 +3202,62 @@ aloNowRouter.get(
         ) o ON TRUE
         WHERE r.workspace = 'AARAU'
           AND r.archived_at IS NULL
-          AND r.status = 'CONTACTED'
-          AND m.fulfillment_method = 'INTERNAL_DELIVERY'
-          AND m.accepted_by = $1
-          AND p.phase = 'AWAITING_PAYMENT'
+          -- ALO_NOW_V4288_ACCEPTED_DRIVER_TOUR
+
+          AND (
+
+            (
+              r.status = 'CONTACTED'
+              AND m.fulfillment_method = 'INTERNAL_DELIVERY'
+              AND m.accepted_by = $1
+              AND p.phase = 'AWAITING_PAYMENT'
+            )
+
+            OR
+
+            (
+              r.status = 'DRIVER_ACCEPTED'
+              AND r.driver_user_id::text = $1::text
+              AND m.fulfillment_method = 'ASSIGNED_DRIVER'
+              AND m.assigned_driver_id::text = $1::text
+
+              AND p.phase IN (
+                'AWAITING_PAYMENT',
+                'PAYMENT_CONFIRMED'
+              )
+            )
+
+          )
+
+
+          -- ALO_NOW_V4288_COMPLETED_TOUR_FILTER
+          AND NOT EXISTS (
+            SELECT 1
+
+            FROM public.alo_now_deliveries finished
+
+            JOIN public.order_fulfillment_workflow fw
+              ON fw.shopify_order_id =
+                 finished.shopify_order_id
+
+            WHERE finished.shopify_order_id =
+                  p.shopify_order_id
+
+              AND p.phase = 'PAYMENT_CONFIRMED'
+              AND p.payment_method = 'ONLINE'
+
+              AND finished.delivery_status = 'DELIVERED'
+              AND finished.delivered_at IS NOT NULL
+
+              AND finished.fulfillment_workspace =
+                  r.workspace
+
+              AND finished.assigned_driver_user_id::text =
+                  r.driver_user_id::text
+
+              AND fw.pack_status = 'COMPLETED'
+          )
+
         ORDER BY r.created_at DESC
         LIMIT 30
       `, [String(staff.id)]);
@@ -3332,6 +3422,35 @@ aloNowRouter.get(
         WHERE r.driver_user_id::text = $1::text
           AND r.archived_at IS NULL
           AND r.status = 'DRIVER_ACCEPTED'
+
+          -- ALO_NOW_V4288_COMPLETED_TOUR_FILTER
+          AND NOT EXISTS (
+            SELECT 1
+
+            FROM public.alo_now_deliveries finished
+
+            JOIN public.order_fulfillment_workflow fw
+              ON fw.shopify_order_id =
+                 finished.shopify_order_id
+
+            WHERE finished.shopify_order_id =
+                  p.shopify_order_id
+
+              AND p.phase = 'PAYMENT_CONFIRMED'
+              AND p.payment_method = 'ONLINE'
+
+              AND finished.delivery_status = 'DELIVERED'
+              AND finished.delivered_at IS NOT NULL
+
+              AND finished.fulfillment_workspace =
+                  r.workspace
+
+              AND finished.assigned_driver_user_id::text =
+                  r.driver_user_id::text
+
+              AND fw.pack_status = 'COMPLETED'
+          )
+
 
         ORDER BY r.created_at DESC
         LIMIT 30
