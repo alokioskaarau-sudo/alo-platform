@@ -2156,6 +2156,317 @@ aloNowRouter.post(
 );
 
 
+
+// ALO_NOW_V4231_FEEDBACK_API
+
+aloNowRouter.post(
+  "/order-requests/:id/feedback",
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    if(process.env.ALO_NOW_REQUESTS_ENABLED!=="true"){
+      return res.status(503).json({ok:false});
+    }
+
+    const id=String(req.params.id??"");
+    const token=req.body?.statusToken;
+
+    const driver=req.body?.driverRating??null;
+    const service=req.body?.serviceRating??null;
+    const readOnly=req.body?.readOnly===true;
+
+    const rawComment=req.body?.comment;
+
+    const comment=
+      typeof rawComment==="string"
+        ? rawComment.trim()
+        : null;
+
+    const valid=(v:unknown)=>
+      v===null ||
+      (
+        typeof v==="number" &&
+        Number.isInteger(v) &&
+        v>=1 && v<=5
+      );
+
+    if(
+      !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ||
+      typeof token!=="string" ||
+      !/^[A-Za-z0-9_-]{43}$/.test(token) ||
+      !valid(driver) ||
+      !valid(service) ||
+      (
+        rawComment!==undefined &&
+        rawComment!==null &&
+        typeof rawComment!=="string"
+      ) ||
+      (comment!==null && comment.length>500) ||
+      (
+        !readOnly &&
+        driver===null &&
+        service===null &&
+        !comment
+      )
+    ){
+      return res.status(400).json({
+        ok:false,
+        error:"INVALID_FEEDBACK"
+      });
+    }
+
+    try{
+
+      const {createHash}=await import("node:crypto");
+
+      const {db}=await import("../database/db.js");
+
+      const digest=createHash("sha256")
+        .update(token)
+        .digest("hex");
+
+      const eligible=`
+        WITH eligible AS (
+          SELECT
+            r.id AS request_id,
+            d.id AS delivery_id,
+            d.assigned_driver_user_id
+              AS driver_user_id,
+            d.shopify_order_id
+          FROM alo_now_order_requests r
+          JOIN alo_now_payment_states p
+            ON p.request_id=r.id
+          JOIN alo_now_deliveries d
+            ON d.shopify_order_id=p.shopify_order_id
+          WHERE r.id=$1::uuid
+            AND r.customer_status_token_hash=$2
+            AND r.archived_at IS NULL
+            AND r.workspace=d.fulfillment_workspace
+            AND p.phase='PAYMENT_CONFIRMED'
+            AND p.payment_method='ONLINE'
+            AND d.delivery_status='DELIVERED'
+            AND d.assigned_driver_user_id IS NOT NULL
+            AND d.delivered_at >
+              NOW()-INTERVAL '7 days'
+          LIMIT 2
+        )
+      `;
+
+      if(readOnly){
+
+        const result=await db.query(
+          eligible+`
+            SELECT
+              f.rating,
+              f.service_rating,
+              f.comment
+            FROM eligible e
+            LEFT JOIN alo_now_driver_feedback f
+              ON f.request_id=e.request_id
+              AND f.delivery_id=e.delivery_id
+              AND f.driver_user_id=e.driver_user_id
+            WHERE (SELECT count(*) FROM eligible)=1
+          `,[id,digest]
+        );
+
+        if(result.rows.length!==1){
+          return res.status(404).json({
+            ok:false,
+            error:"FEEDBACK_NOT_AVAILABLE"
+          });
+        }
+
+        const row=result.rows[0];
+
+        return res.json({
+          ok:true,
+          driverRating:row.rating,
+          serviceRating:row.service_rating,
+          comment:row.comment
+        });
+
+      }
+
+      const saved=await db.query(
+        eligible+`
+          INSERT INTO alo_now_driver_feedback (
+            request_id,
+            delivery_id,
+            driver_user_id,
+            shopify_order_id,
+            rating,
+            service_rating,
+            comment
+          )
+          SELECT
+            request_id,
+            delivery_id,
+            driver_user_id,
+            shopify_order_id,
+            $3::smallint,
+            $4::smallint,
+            $5::text
+          FROM eligible
+          WHERE (SELECT count(*) FROM eligible)=1
+
+          ON CONFLICT(request_id) DO UPDATE
+          SET
+            rating=COALESCE(
+              EXCLUDED.rating,
+              alo_now_driver_feedback.rating
+            ),
+            service_rating=COALESCE(
+              EXCLUDED.service_rating,
+              alo_now_driver_feedback.service_rating
+            ),
+            comment=COALESCE(
+              EXCLUDED.comment,
+              alo_now_driver_feedback.comment
+            ),
+            updated_at=NOW()
+          WHERE
+            alo_now_driver_feedback.delivery_id
+              =EXCLUDED.delivery_id
+            AND alo_now_driver_feedback.driver_user_id
+              =EXCLUDED.driver_user_id
+            AND alo_now_driver_feedback.shopify_order_id
+              =EXCLUDED.shopify_order_id
+
+          RETURNING rating,service_rating,comment
+        `,[id,digest,driver,service,comment]
+      );
+
+      if(saved.rows.length!==1){
+        return res.status(404).json({
+          ok:false,
+          error:"FEEDBACK_NOT_AVAILABLE"
+        });
+      }
+
+      const row=saved.rows[0];
+
+      return res.json({
+        ok:true,
+        driverRating:row.rating,
+        serviceRating:row.service_rating,
+        comment:row.comment
+      });
+
+    }catch(error){
+
+      console.error(
+        "ALO_NOW_FEEDBACK_ERROR",
+        error instanceof Error
+          ? error.name:"UNKNOWN"
+      );
+
+      return res.status(503).json({
+        ok:false,
+        error:"FEEDBACK_UNAVAILABLE"
+      });
+
+    }
+  }
+);
+
+// ALO_NOW_V4231_ADMIN_FEEDBACK
+
+aloNowRouter.get(
+  "/admin/feedback",
+  requireStaffAuth,
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    try{
+
+      const staff=getStaffUser(res);
+
+      const {db}=await import("../database/db.js");
+
+      const permission=await db.query(`
+        SELECT id
+        FROM staff_users
+        WHERE id=$1
+          AND active=true
+          AND UPPER(role::text)='ADMIN'
+      `,[staff.id]);
+
+      if(permission.rows.length!==1){
+        return res.status(403).json({
+          ok:false,
+          error:"ADMIN_REQUIRED"
+        });
+      }
+
+      const summary=await db.query(`
+        SELECT
+          count(*)::int AS total,
+          count(rating)::int AS driver_count,
+          count(service_rating)::int AS service_count,
+          round(avg(rating),2) AS driver_average,
+          round(avg(service_rating),2) AS service_average
+        FROM alo_now_driver_feedback
+        WHERE created_at>=
+          NOW()-INTERVAL '30 days'
+      `);
+
+      const drivers=await db.query(`
+        SELECT
+          driver_user_id,
+          count(rating)::int AS reviews,
+          round(avg(rating),2) AS average
+        FROM alo_now_driver_feedback
+        WHERE rating IS NOT NULL
+          AND created_at>=
+            NOW()-INTERVAL '30 days'
+        GROUP BY driver_user_id
+        ORDER BY reviews DESC
+      `);
+
+      const reviews=await db.query(`
+        SELECT
+          d.shopify_order_name,
+          d.fulfillment_workspace,
+          f.driver_user_id,
+          f.rating,
+          f.service_rating,
+          f.comment,
+          f.created_at,
+          f.updated_at
+        FROM alo_now_driver_feedback f
+        JOIN alo_now_deliveries d
+          ON d.id=f.delivery_id
+        ORDER BY f.updated_at DESC
+        LIMIT 100
+      `);
+
+      return res.json({
+        ok:true,
+        periodDays:30,
+        summary:summary.rows[0],
+        drivers:drivers.rows,
+        reviews:reviews.rows
+      });
+
+    }catch(error){
+
+      console.error(
+        "ALO_NOW_ADMIN_FEEDBACK_ERROR",
+        error instanceof Error
+          ? error.name:"UNKNOWN"
+      );
+
+      return res.status(503).json({
+        ok:false,
+        error:"ADMIN_FEEDBACK_UNAVAILABLE"
+      });
+
+    }
+  }
+);
+
 // ALO_NOW_V4195_FINAL_BACKEND
 
 aloNowRouter.post(

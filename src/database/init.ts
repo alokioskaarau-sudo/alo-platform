@@ -2278,6 +2278,35 @@ console.log(
 
 
   await ensureAloNowGpsSchema();
+
+    // ALO_NOW_V4231_FEEDBACK_SCHEMA
+
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS alo_now_driver_feedback (
+        request_id UUID PRIMARY KEY
+          REFERENCES alo_now_order_requests(id),
+        delivery_id BIGINT NOT NULL UNIQUE
+          REFERENCES alo_now_deliveries(id),
+        driver_user_id BIGINT NOT NULL,
+        shopify_order_id TEXT NOT NULL,
+        rating SMALLINT
+          CHECK(rating BETWEEN 1 AND 5),
+        service_rating SMALLINT
+          CHECK(service_rating BETWEEN 1 AND 5),
+        comment TEXT
+          CHECK(char_length(comment)<=500),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS
+        alo_now_driver_feedback_driver_idx
+      ON alo_now_driver_feedback(
+        driver_user_id,created_at
+      );
+    `);
+
+
 }
 
 
