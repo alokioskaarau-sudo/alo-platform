@@ -932,6 +932,151 @@ aloNowRouter.post(
           staffUser.id
         );
 
+      // ALO_NOW_V4331_AUTO_COMMISSION
+      // Finance failure must not undo delivery.
+
+      let commissionBookingV4331={
+        status:"PENDING",
+        commissionRappen:null as number|null
+      };
+
+      if(
+        process.env.ALO_NOW_AUTO_COMMISSION_ENABLED
+          ==="true"
+      ){
+
+        try{
+
+          const {db}=await import(
+            "../database/db.js"
+          );
+
+          const owned=await db.query(`
+            SELECT fulfillment_workspace
+            FROM alo_now_deliveries
+            WHERE shopify_order_id=$1
+              AND assigned_driver_user_id::text=$2
+              AND delivery_status='DELIVERED'
+              AND delivered_at IS NOT NULL
+              AND cancelled_at IS NULL
+          `,[
+            orderId,
+            String(staffUser.id)
+          ]);
+
+          if(owned.rows.length!==1){
+
+            throw new Error(
+              "COMMISSION_DELIVERY_SCOPE_REQUIRED"
+            );
+
+          }
+
+          const workspace=
+            owned.rows[0].fulfillment_workspace;
+
+          if(
+            workspace!=="AARAU" &&
+            workspace!=="OLTEN"
+          ){
+
+            throw new Error(
+              "INVALID_COMMISSION_WORKSPACE"
+            );
+
+          }
+
+          const {
+            verifyCommissionEvidenceV4325
+          }=await import(
+            "../modules/aloNow/aloNowCommissionEvidence.v4325.js"
+          );
+
+          const evidence=
+            await verifyCommissionEvidenceV4325(
+              orderId
+            );
+
+          if(evidence.verified){
+
+            const {
+              bookOnlineCommissionV4318
+            }=await import(
+              "../modules/aloNow/aloNowOnlineCommission.v4318.js"
+            );
+
+            const booked=
+              await bookOnlineCommissionV4318({
+
+                orderId,
+
+                driverUserId:String(
+                  staffUser.id
+                ),
+
+                workspace,
+
+                providerPaymentVerified:true,
+
+                refundsChecked:true,
+
+                finalHandoffVerified:true,
+
+                paymentReference:
+                  "SHOPIFY-ORDER:"+orderId
+
+              });
+
+            commissionBookingV4331={
+              status:booked.alreadyBooked
+                ?"ALREADY_BOOKED"
+                :"BOOKED",
+
+              commissionRappen:
+                booked.commissionRappen
+
+            };
+
+          }else{
+
+            commissionBookingV4331={
+              status:evidence.fullyDiscounted
+                ?"DISCOUNT_REVIEW"
+                :"PAYMENT_REVIEW",
+
+              commissionRappen:null
+            };
+
+          }
+
+        }catch(error){
+
+          commissionBookingV4331={
+            status:"FINANCE_REVIEW_REQUIRED",
+            commissionRappen:null
+          };
+
+          console.error(
+            "ALO NOW V4331 COMMISSION PENDING",
+            orderId,
+            error instanceof Error
+              ?error.message
+              :"UNKNOWN_ERROR"
+          );
+
+        }
+
+      }else{
+
+        commissionBookingV4331={
+          status:"AUTO_BOOKING_DISABLED",
+          commissionRappen:null
+        };
+
+      }
+
+
+
       return res.json({
         ok: true,
         delivery:
@@ -940,6 +1085,8 @@ aloNowRouter.post(
           result.alreadyDelivered,
         shopifyFulfillmentStatus:
           result.shopifyFulfillmentStatus,
+        commissionBooking:
+          commissionBookingV4331,
         workflow:
           result.workflow,
 
