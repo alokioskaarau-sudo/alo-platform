@@ -78,7 +78,16 @@ export async function readDeliveryEarningsV4304(
 
       AND r.workspace=$3
 
-      AND r.driver_user_id::text=$2
+      AND (
+        r.driver_user_id::text=$2
+        OR (
+          r.driver_user_id IS NULL
+          AND r.quote_status='MANUAL_APPROVAL'
+          AND r.status='CONTACTED'
+        )
+      )
+      -- ALO_NOW_V4320_MANUAL_COMMISSION
+      AND d.cancelled_at IS NULL
 
       AND d.delivery_status='DELIVERED'
 
