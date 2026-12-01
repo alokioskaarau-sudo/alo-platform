@@ -819,6 +819,92 @@ aloNowRouter.post(
   }
 );
 
+
+// ALO_NOW_V4309_DRIVER_EARNINGS
+// Read-only, authenticated, owner-scoped.
+
+aloNowRouter.get(
+  "/deliveries/:orderId/earnings-summary",
+  requireStaffAuth,
+  async (req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    try{
+
+      const staffUser=getStaffUser(res);
+
+      const driverId=String(staffUser.id);
+
+      const orderId=String(
+        req.params.orderId??""
+      ).trim();
+
+      if(
+        !/^gid:\/\/shopify\/Order\/[1-9][0-9]*$/.test(orderId)
+      ){
+
+        return res.status(400).json({
+          ok:false,
+          error:"INVALID_ORDER_ID"
+        });
+
+      }
+
+      const {db}=await import(
+        "../database/db.js"
+      );
+
+      const owned=await db.query(`
+        SELECT fulfillment_workspace
+        FROM alo_now_deliveries
+        WHERE shopify_order_id=$1
+          AND assigned_driver_user_id::text=$2
+      `,[orderId,driverId]);
+
+      if(owned.rows.length!==1){
+
+        return res.status(404).json({
+          ok:false,
+          error:"DELIVERY_NOT_FOUND"
+        });
+
+      }
+
+      const {readDeliveryEarningsV4304}=
+        await import(
+          "../modules/aloNow/aloNowDeliveryEarnings.v4304.js"
+        );
+
+      const earnings=
+        await readDeliveryEarningsV4304(
+          orderId,
+          driverId,
+          owned.rows[0].fulfillment_workspace
+        );
+
+      return res.json({
+        ok:true,
+        ...earnings
+      });
+
+    }catch(error){
+
+      console.error(
+        "ALO NOW V4309 EARNINGS ERROR",
+        error
+      );
+
+      return res.status(500).json({
+        ok:false,
+        error:"EARNINGS_SUMMARY_UNAVAILABLE"
+      });
+
+    }
+
+  }
+);
+
 aloNowRouter.post(
   "/deliveries/:orderId/deliver",
   requireStaffAuth,
