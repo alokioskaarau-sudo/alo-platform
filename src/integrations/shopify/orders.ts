@@ -473,3 +473,160 @@ export async function getShopifyOrderById(
 
   return data?.order ?? null;
 }
+
+
+// ALO_NOW_V4341_CANCEL_PAID
+// Shopify remains the authoritative cancellation provider.
+// Never delete the accounting order.
+
+export async function readShopifyCancellationV4341(
+  orderId:string
+){
+
+  if(!/^gid:\/\/shopify\/Order\/[1-9][0-9]*$/.test(orderId)){
+    throw new Error("INVALID_SHOPIFY_ORDER_ID");
+  }
+
+  const data=await shopifyGraphQL(`
+    query AloCancellationStatus($id:ID!){
+      order(id:$id){
+        id
+        cancelledAt
+        displayFinancialStatus
+        displayFulfillmentStatus
+        totalPriceSet{
+          shopMoney{amount currencyCode}
+        }
+        totalRefundedSet{
+          shopMoney{amount currencyCode}
+        }
+        totalOutstandingSet{
+          shopMoney{amount currencyCode}
+        }
+      }
+    }
+  `,{id:orderId});
+
+  const order=data?.order;
+
+  if(!order || order.id!==orderId){
+    throw new Error("SHOPIFY_ORDER_NOT_FOUND");
+  }
+
+  return order;
+
+}
+
+export async function cancelPaidShopifyOrderV4341(
+  orderId:string
+){
+
+  const before=await readShopifyCancellationV4341(
+    orderId
+  );
+
+  if(before.cancelledAt){
+
+    return {
+      ok:true,
+      alreadyCancelled:true,
+      order:before
+    };
+
+  }
+
+  if(
+    before.displayFulfillmentStatus!=="UNFULFILLED"
+  ){
+
+    throw new Error(
+      "FULFILLED_ORDER_REQUIRES_RETURN_REVIEW"
+    );
+
+  }
+
+  if(
+    before.displayFinancialStatus!=="PAID"
+  ){
+
+    throw new Error(
+      "SHOPIFY_PAYMENT_REVIEW_REQUIRED"
+    );
+
+  }
+
+  const data=await shopifyGraphQL(`
+    mutation AloCancelPaidOrder($id:ID!){
+      orderCancel(
+        orderId:$id
+        reason:OTHER
+        refundMethod:{
+          originalPaymentMethodsRefund:true
+        }
+        restock:true
+        notifyCustomer:true
+        staffNote:"ALO NOW: cancelled by authorized staff"
+      ){
+        job{id done}
+        orderCancelUserErrors{
+          field message code
+        }
+      }
+    }
+  `,{id:orderId});
+
+  const result=data?.orderCancel;
+
+  if(
+    !result ||
+    result.orderCancelUserErrors?.length
+  ){
+
+    throw new Error(
+      "SHOPIFY_CANCEL_REJECTED: "+
+      JSON.stringify(
+        result?.orderCancelUserErrors??[]
+      )
+    );
+
+  }
+
+  // Shopify cancellation is asynchronous.
+  // Do not claim success before it is confirmed.
+
+  for(let attempt=0;attempt<8;attempt++){
+
+    const current=
+      await readShopifyCancellationV4341(
+        orderId
+      );
+
+    if(current.cancelledAt){
+
+      return {
+        ok:true,
+        alreadyCancelled:false,
+        order:current
+      };
+
+    }
+
+    await new Promise(
+      resolve=>setTimeout(resolve,750)
+    );
+
+  }
+
+  return {
+
+    ok:false,
+
+    alreadyCancelled:false,
+
+    pending:true,
+
+    jobId:result.job?.id??null
+
+  };
+
+}

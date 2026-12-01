@@ -1390,7 +1390,7 @@ aloNowRouter.post(
       await client.query("SET LOCAL statement_timeout='10s'");
 
       const result=await client.query(`
-        SELECT id,status,archived_at
+        SELECT id,status,archived_at,workspace
         FROM public.alo_now_order_requests
         WHERE id=$1::uuid
           AND workspace=ANY($2::text[])
@@ -1411,6 +1411,498 @@ aloNowRouter.post(
         return res.json({ok:true,archived:true});
       }
 
+      const payments=await client.query(`
+        SELECT phase,shopify_order_id
+        FROM public.alo_now_payment_states
+        WHERE request_id=$1::uuid
+        FOR UPDATE
+      `,[id]);
+
+
+
+      // ALO_NOW_V4346_ARCHIVE_COMPLETED
+      // Archive completed orders without reversing
+      // payments, fulfillment or driver earnings.
+
+      const managementModeV4346=
+        String(req.query.mode??"cancel");
+
+      if(
+        managementModeV4346!=="cancel" &&
+        managementModeV4346!=="archive_completed"
+      ){
+
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          ok:false,error:"INVALID_MANAGEMENT_MODE"
+        });
+
+      }
+
+      if(
+        managementModeV4346==="archive_completed"
+      ){
+
+        if(
+          payments.rows.length!==1 ||
+          payments.rows[0].phase!=="PAYMENT_CONFIRMED"
+        ){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            error:"Nur abgeschlossene Aufträge können archiviert werden."
+          });
+
+        }
+
+        const completedOrderId=String(
+          payments.rows[0].shopify_order_id??""
+        );
+
+        const completed=await client.query(`
+          SELECT
+            id,
+            delivery_status,
+            delivered_at,
+            cancelled_at
+          FROM alo_now_deliveries
+          WHERE shopify_order_id=$1
+            AND fulfillment_workspace=$2
+          FOR UPDATE
+        `,[
+          completedOrderId,
+          request.workspace
+        ]);
+
+        if(
+          completed.rows.length!==1 ||
+          completed.rows[0].delivery_status!=="DELIVERED" ||
+          !completed.rows[0].delivered_at ||
+          completed.rows[0].cancelled_at
+        ){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            error:"Dieser Auftrag ist noch nicht vollständig zugestellt."
+          });
+
+        }
+
+        const workflow=await client.query(`
+          SELECT pack_status
+          FROM order_fulfillment_workflow
+          WHERE shopify_order_id=$1
+          FOR UPDATE
+        `,[completedOrderId]);
+
+        if(
+          workflow.rows.length!==1 ||
+          workflow.rows[0].pack_status!=="COMPLETED"
+        ){
+
+          throw new Error(
+            "PACK_COMPLETION_REQUIRED"
+          );
+
+        }
+
+        const {getShopifyOrderById}=
+          await import(
+            "../integrations/shopify/orders.js"
+          );
+
+        const order=
+          await getShopifyOrderById(
+            completedOrderId
+          );
+
+        const attrs=Array.isArray(
+          order?.noteAttributes
+        )?order.noteAttributes:[];
+
+        const identity=attrs.filter(
+          (a:any)=>a.name==="alo_now_request_id"
+        );
+
+        if(
+          !order ||
+          order.id!==completedOrderId ||
+          order.cancelledAt ||
+          order.displayFinancialStatus!=="PAID" ||
+          order.displayFulfillmentStatus!=="FULFILLED" ||
+          identity.length!==1 ||
+          identity[0].value!==id
+        ){
+
+          throw new Error(
+            "SHOPIFY_COMPLETION_REVIEW_REQUIRED"
+          );
+
+        }
+
+        const archived=await client.query(`
+          UPDATE alo_now_order_requests
+          SET archived_at=NOW(),
+              archived_by=$2,
+              archive_reason='ADMIN_CLOSED',
+              updated_at=NOW()
+          WHERE id=$1::uuid
+            AND archived_at IS NULL
+          RETURNING id
+        `,[id,String(staff.id)]);
+
+        if(archived.rowCount!==1){
+
+          throw new Error(
+            "ARCHIVE_CONFLICT"
+          );
+
+        }
+
+        await client.query("COMMIT");
+
+        return res.json({
+
+          ok:true,
+          archived:true,
+          cancelled:false,
+          refunded:false,
+          requestId:id
+
+        });
+
+      }
+
+
+      // ALO_NOW_V4344_PAID_CANCEL
+      // Existing unpaid cancellation remains unchanged.
+
+      if(payments.rows.some(
+        p=>p.shopify_order_id!=null
+          || p.phase==="PAYMENT_CONFIRMED"
+      )){
+
+        if(
+          payments.rows.length!==1 ||
+          payments.rows[0].phase!=="PAYMENT_CONFIRMED"
+        ){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            error:"PAYMENT_REQUIRES_REVIEW"
+          });
+
+        }
+
+
+        if(
+          process.env.ALO_NOW_PAID_CANCEL_ENABLED
+            !=="true"
+        ){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            error:"Bezahlte Stornierungen sind noch nicht freigegeben. Abgeschlossene Aufträge bitte archivieren."
+          });
+
+        }
+
+        const orderId=String(
+          payments.rows[0].shopify_order_id??""
+        );
+
+        if(
+          !/^gid:\/\/shopify\/Order\/[1-9][0-9]*$/.test(orderId)
+        ){
+
+          throw new Error(
+            "INVALID_SHOPIFY_ORDER_ID"
+          );
+
+        }
+
+        const deliveries=await client.query(`
+          SELECT
+            id,
+            fulfillment_workspace,
+            delivery_status,
+            picked_up_at,
+            on_the_way_at,
+            delivered_at,
+            cancelled_at
+          FROM alo_now_deliveries
+          WHERE shopify_order_id=$1
+          FOR UPDATE
+        `,[orderId]);
+
+        if(
+          deliveries.rows.length!==1 ||
+          deliveries.rows[0].fulfillment_workspace
+            !==request.workspace
+        ){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            error:"DELIVERY_SCOPE_REVIEW_REQUIRED"
+          });
+
+        }
+
+        const delivery=deliveries.rows[0];
+
+        if(
+          delivery.delivered_at ||
+          delivery.picked_up_at ||
+          delivery.on_the_way_at ||
+          [
+            "PICKED_UP",
+            "ON_THE_WAY",
+            "DELIVERED"
+          ].includes(delivery.delivery_status)
+        ){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            error:"Lieferung bereits unterwegs oder zugestellt. Separate Stornierung erforderlich."
+          });
+
+        }
+
+        if(![
+          "WAITING_FOR_DRIVER",
+          "DRIVER_ASSIGNED",
+          "READY_FOR_PICKUP",
+          "CANCELLED"
+        ].includes(delivery.delivery_status)){
+
+          throw new Error(
+            "DELIVERY_STATUS_REVIEW_REQUIRED"
+          );
+
+        }
+
+        const finance=await client.query(`
+          SELECT id
+          FROM alo_now_driver_finance_events
+          WHERE order_id=$1
+          LIMIT 1
+        `,[orderId]);
+
+        if(finance.rows.length){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            error:"FINANCE_REVIEW_REQUIRED"
+          });
+
+        }
+
+        const {
+          getShopifyOrderById,
+          cancelPaidShopifyOrderV4341
+        }=await import(
+          "../integrations/shopify/orders.js"
+        );
+
+        const shopifyOrder=
+          await getShopifyOrderById(orderId);
+
+        if(
+          !shopifyOrder ||
+          shopifyOrder.id!==orderId
+        ){
+
+          throw new Error(
+            "SHOPIFY_ORDER_MISMATCH"
+          );
+
+        }
+
+        const attrs=Array.isArray(
+          shopifyOrder.noteAttributes
+        )
+          ?shopifyOrder.noteAttributes
+          :[];
+
+        const requestAttrs=attrs.filter(
+          (v:any)=>v.name==="alo_now_request_id"
+        );
+
+        if(
+          requestAttrs.length!==1 ||
+          requestAttrs[0].value!==id
+        ){
+
+          throw new Error(
+            "SHOPIFY_REQUEST_IDENTITY_MISMATCH"
+          );
+
+        }
+
+        if(
+          !shopifyOrder.cancelledAt &&
+          (
+            shopifyOrder.displayFinancialStatus!=="PAID" ||
+            shopifyOrder.displayFulfillmentStatus!=="UNFULFILLED"
+          )
+        ){
+
+          throw new Error(
+            "SHOPIFY_CANCELLATION_REVIEW_REQUIRED"
+          );
+
+        }
+
+        // Stop the local delivery before submitting
+        // the irreversible provider cancellation.
+        //
+        // This is a durable hold. In case of a
+        // provider timeout, do not reactivate it
+        // automatically.
+
+        const held=await client.query(`
+          UPDATE alo_now_deliveries
+          SET
+            delivery_status='CANCELLED',
+            cancelled_at=COALESCE(
+              cancelled_at,NOW()
+            ),
+            updated_at=NOW(),
+            version=version+1
+          WHERE id=$1
+            AND delivered_at IS NULL
+            AND picked_up_at IS NULL
+            AND on_the_way_at IS NULL
+          RETURNING id
+        `,[delivery.id]);
+
+        if(held.rowCount!==1){
+
+          throw new Error(
+            "DELIVERY_CANCELLATION_CONFLICT"
+          );
+
+        }
+
+        await client.query("COMMIT");
+
+        // Separate transaction protects the
+        // cancellation request from concurrent
+        // admin actions.
+
+        await client.query("BEGIN");
+
+        await client.query(`
+          SELECT id
+          FROM alo_now_order_requests
+          WHERE id=$1::uuid
+          FOR UPDATE
+        `,[id]);
+
+        const cancelled=
+          await cancelPaidShopifyOrderV4341(
+            orderId
+          );
+
+        if(
+          !cancelled.ok ||
+          !cancelled.order?.cancelledAt
+        ){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            pending:true,
+            error:"Shopify-Stornierung noch nicht bestätigt. Lieferung gesperrt. Bitte Status erneut prüfen."
+          });
+
+        }
+
+        const finalOrder=cancelled.order;
+
+        const totalMoney=
+          finalOrder.totalPriceSet?.shopMoney;
+
+        const refundMoney=
+          finalOrder.totalRefundedSet?.shopMoney;
+
+        const total=Number(
+          totalMoney?.amount
+        );
+
+        const refunded=Number(
+          refundMoney?.amount
+        );
+
+        const refundConfirmed=
+          totalMoney?.currencyCode==="CHF" &&
+          refundMoney?.currencyCode==="CHF" &&
+          typeof totalMoney?.amount==="string" &&
+          typeof refundMoney?.amount==="string" &&
+          Number.isFinite(total) &&
+          Number.isFinite(refunded) &&
+          total>=0 &&
+          refunded>=0 &&
+          (
+            total===0 ||
+            (
+              finalOrder.displayFinancialStatus==="REFUNDED" &&
+              Math.round(refunded*100)>=
+                Math.round(total*100)
+            )
+          );
+
+        if(!refundConfirmed){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            pending:true,
+            error:"Shopify-Stornierung bestätigt. Rückerstattung wird noch geprüft. Auftrag bleibt sichtbar."
+          });
+
+        }
+
+        await client.query(`
+          UPDATE public.alo_now_order_requests
+          SET archived_at=NOW(),
+              archived_by=$2,
+              archive_reason='ADMIN_CLOSED',
+              updated_at=NOW()
+          WHERE id=$1::uuid
+            AND archived_at IS NULL
+        `,[id,String(staff.id)]);
+
+        await client.query("COMMIT");
+
+        return res.json({
+          ok:true,
+          archived:true,
+          cancelled:true,
+          refundConfirmed:true,
+          requestId:id
+        });
+
+      }
+
+
       if(![
         "PENDING_REVIEW",
         "CONTACTED",
@@ -1423,13 +1915,6 @@ aloNowRouter.post(
           ok:false,error:"ORDER_REQUIRES_SEPARATE_CANCELLATION"
         });
       }
-
-      const payments=await client.query(`
-        SELECT phase,shopify_order_id
-        FROM public.alo_now_payment_states
-        WHERE request_id=$1::uuid
-        FOR UPDATE
-      `,[id]);
 
       if(payments.rows.some(payment=>
         payment.shopify_order_id!=null ||
