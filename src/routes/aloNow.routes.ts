@@ -2899,7 +2899,16 @@ aloNowRouter.get(
                r.delivery_address,
                r.verified_subtotal_chf,
                r.quoted_delivery_fee_chf,
-               NULL::jsonb AS delivery_contact,
+               jsonb_build_object(
+                 'firstName', COALESCE(
+                   r.delivery_contact->>'firstName',
+                   r.delivery_contact->>'first_name'
+                 ),
+                 'lastName', COALESCE(
+                   r.delivery_contact->>'lastName',
+                   r.delivery_contact->>'last_name'
+                 )
+               ) AS delivery_contact,
                r.status,
                r.quote_status,
                r.reservation_expires_at
