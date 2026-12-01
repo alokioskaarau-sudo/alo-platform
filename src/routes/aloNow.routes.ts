@@ -1579,6 +1579,156 @@ aloNowRouter.post(
       }
 
 
+
+      // ALO_NOW_V4352
+      // Explicitly authorized completed zero-value
+      // test orders. No monetary refund.
+
+      const zeroTestOrdersV4352=new Set([
+        "gid://shopify/Order/6602137206868",
+        "gid://shopify/Order/6601860710484",
+        "gid://shopify/Order/6600830484564",
+        "gid://shopify/Order/6594317385812"
+      ]);
+
+      if(
+        managementModeV4346==="cancel" &&
+        payments.rows.length===1 &&
+        payments.rows[0].phase==="PAYMENT_CONFIRMED" &&
+        zeroTestOrdersV4352.has(
+          String(payments.rows[0].shopify_order_id)
+        )
+      ){
+
+        if(staff.role!=="ADMIN"){
+          await client.query("ROLLBACK");
+
+          return res.status(403).json({
+            ok:false,
+            error:"Nur Administratoren dürfen abgeschlossene Testbestellungen stornieren."
+          });
+        }
+
+        const orderId=String(
+          payments.rows[0].shopify_order_id
+        );
+
+        const deliveries=await client.query(`
+          SELECT id,delivery_status,delivered_at
+          FROM alo_now_deliveries
+          WHERE shopify_order_id=$1
+            AND fulfillment_workspace=$2
+          FOR UPDATE
+        `,[orderId,request.workspace]);
+
+        if(
+          deliveries.rows.length!==1 ||
+          deliveries.rows[0].delivery_status!=="DELIVERED" ||
+          !deliveries.rows[0].delivered_at
+        ){
+          throw new Error("DELIVERY_REVIEW_REQUIRED");
+        }
+
+        const finance=await client.query(`
+          SELECT id
+          FROM alo_now_driver_finance_events
+          WHERE order_id=$1
+          LIMIT 1
+        `,[orderId]);
+
+        if(finance.rows.length){
+          throw new Error("FINANCE_REVIEW_REQUIRED");
+        }
+
+        const {
+          getShopifyOrderById,
+          readShopifyCancellationV4341,
+          cancelPaidShopifyOrderV4341
+        }=await import(
+          "../integrations/shopify/orders.js"
+        );
+
+        const order=await getShopifyOrderById(orderId);
+
+        const attrs=Array.isArray(order?.noteAttributes)
+          ?order.noteAttributes:[];
+
+        const identity=attrs.filter(
+          (a:any)=>a.name==="alo_now_request_id"
+        );
+
+        if(
+          !order ||
+          order.id!==orderId ||
+          identity.length!==1 ||
+          identity[0].value!==id
+        ){
+          throw new Error("SHOPIFY_ORDER_IDENTITY_MISMATCH");
+        }
+
+        const evidence=
+          await readShopifyCancellationV4341(orderId);
+
+        for(const money of [
+          evidence.totalPriceSet?.shopMoney,
+          evidence.totalReceivedSet?.shopMoney,
+          evidence.totalRefundedSet?.shopMoney,
+          evidence.totalOutstandingSet?.shopMoney
+        ]){
+
+          if(
+            money?.currencyCode!=="CHF" ||
+            !/^0(?:\.0{1,2})?$/.test(
+              String(money?.amount??"")
+            )
+          ){
+            throw new Error("ZERO_PAYMENT_NOT_CONFIRMED");
+          }
+
+        }
+
+        const cancelled=
+          await cancelPaidShopifyOrderV4341(orderId);
+
+        if(
+          !cancelled.ok ||
+          !cancelled.order?.cancelledAt
+        ){
+
+          await client.query("ROLLBACK");
+
+          return res.status(409).json({
+            ok:false,
+            pending:true,
+            error:"Shopify-Stornierung noch in Bearbeitung. Bitte erneut prüfen."
+          });
+
+        }
+
+        await client.query(`
+          UPDATE alo_now_order_requests
+          SET archived_at=NOW(),
+              archived_by=$2,
+              archive_reason='ADMIN_CLOSED',
+              updated_at=NOW()
+          WHERE id=$1::uuid
+            AND archived_at IS NULL
+        `,[id,String(staff.id)]);
+
+        await client.query("COMMIT");
+
+        return res.json({
+          ok:true,
+          archived:true,
+          cancelled:true,
+          refundConfirmed:true,
+          refundRappen:0,
+          requestId:id
+        });
+
+      }
+
+
       // ALO_NOW_V4344_PAID_CANCEL
       // Existing unpaid cancellation remains unchanged.
 

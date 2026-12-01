@@ -492,6 +492,13 @@ export async function readShopifyCancellationV4341(
       order(id:$id){
         id
         cancelledAt
+        fulfillments(first:50){
+          id
+          status
+        }
+        totalReceivedSet{
+          shopMoney{amount currencyCode}
+        }
         displayFinancialStatus
         displayFulfillmentStatus
         totalPriceSet{
@@ -521,7 +528,9 @@ export async function cancelPaidShopifyOrderV4341(
   orderId:string
 ){
 
-  const before=await readShopifyCancellationV4341(
+  // ALO_NOW_V4351_ZERO_CANCEL
+
+  let before=await readShopifyCancellationV4341(
     orderId
   );
 
@@ -535,15 +544,126 @@ export async function cancelPaidShopifyOrderV4341(
 
   }
 
-  if(
-    before.displayFulfillmentStatus!=="UNFULFILLED"
-  ){
 
-    throw new Error(
-      "FULFILLED_ORDER_REQUIRES_RETURN_REVIEW"
+  const totalMoney=before.totalPriceSet?.shopMoney;
+  const receivedMoney=before.totalReceivedSet?.shopMoney;
+
+  if(
+    totalMoney?.currencyCode!=="CHF" ||
+    receivedMoney?.currencyCode!=="CHF" ||
+    !/^\d+(\.\d{1,2})?$/.test(
+      String(totalMoney?.amount??"")
+    ) ||
+    !/^\d+(\.\d{1,2})?$/.test(
+      String(receivedMoney?.amount??"")
+    )
+  ){
+    throw new Error("SHOPIFY_AMOUNT_REVIEW_REQUIRED");
+  }
+
+  const zeroPayment=
+    Number(totalMoney.amount)===0 &&
+    Number(receivedMoney.amount)===0;
+
+  if(before.displayFinancialStatus!=="PAID"){
+    throw new Error("SHOPIFY_PAYMENT_REVIEW_REQUIRED");
+  }
+
+  const wasFulfilled=
+    before.displayFulfillmentStatus==="FULFILLED";
+
+  if(before.displayFulfillmentStatus!=="UNFULFILLED"){
+
+    if(!zeroPayment || !wasFulfilled){
+
+      throw new Error(
+        "FULFILLED_ORDER_REQUIRES_RETURN_REVIEW"
+      );
+
+    }
+
+    const allowedZeroOrders=[
+      "gid://shopify/Order/6602137206868",
+      "gid://shopify/Order/6601860710484",
+      "gid://shopify/Order/6600830484564",
+      "gid://shopify/Order/6594317385812"
+    ];
+
+    if(!allowedZeroOrders.includes(orderId)){
+
+      throw new Error(
+        "COMPLETED_ZERO_ORDER_REVIEW_REQUIRED"
+      );
+
+    }
+
+    const fulfillments=Array.isArray(before.fulfillments)
+      ?before.fulfillments
+      :[];
+
+    const active=fulfillments.filter(
+      (f:any)=>f.status==="SUCCESS"
     );
 
+    if(
+      active.length===0 ||
+      fulfillments.length>=50 ||
+      fulfillments.some(
+        (f:any)=>!["SUCCESS","CANCELLED"].includes(f.status)
+      )
+    ){
+      throw new Error("FULFILLMENT_REVIEW_REQUIRED");
+    }
+
+    for(const fulfillment of active){
+
+      const result=await shopifyGraphQL(`
+        mutation AloCancelZeroFulfillment($id:ID!){
+          fulfillmentCancel(id:$id){
+            fulfillment{id status}
+            userErrors{field message}
+          }
+        }
+      `,{id:fulfillment.id});
+
+      const cancelled=result?.fulfillmentCancel;
+
+      if(
+        !cancelled ||
+        cancelled.userErrors?.length ||
+        cancelled.fulfillment?.status!=="CANCELLED"
+      ){
+
+        throw new Error(
+          "SHOPIFY_FULFILLMENT_CANCEL_FAILED"
+        );
+
+      }
+
+    }
+
+    before=await readShopifyCancellationV4341(orderId);
+
+    if(before.displayFulfillmentStatus!=="UNFULFILLED"){
+      throw new Error("FULFILLMENT_CANCEL_PENDING");
+    }
+
   }
+
+  // Never automatically restock the previously
+  // completed test orders, including retries.
+
+  const completedTestOrders=[
+    "gid://shopify/Order/6602137206868",
+    "gid://shopify/Order/6601860710484",
+    "gid://shopify/Order/6600830484564",
+    "gid://shopify/Order/6594317385812"
+  ];
+
+  const restock=
+    !wasFulfilled &&
+    !completedTestOrders.includes(orderId);
+
 
   if(
     before.displayFinancialStatus!=="PAID"
@@ -556,14 +676,14 @@ export async function cancelPaidShopifyOrderV4341(
   }
 
   const data=await shopifyGraphQL(`
-    mutation AloCancelPaidOrder($id:ID!){
+    mutation AloCancelPaidOrder($id:ID!,$refund:Boolean!,$restock:Boolean!){
       orderCancel(
         orderId:$id
         reason:OTHER
         refundMethod:{
-          originalPaymentMethodsRefund:true
+          originalPaymentMethodsRefund:$refund
         }
-        restock:true
+        restock:$restock
         notifyCustomer:true
         staffNote:"ALO NOW: cancelled by authorized staff"
       ){
@@ -573,7 +693,11 @@ export async function cancelPaidShopifyOrderV4341(
         }
       }
     }
-  `,{id:orderId});
+  `,{
+    id:orderId,
+    refund:!zeroPayment,
+    restock
+  });
 
   const result=data?.orderCancel;
 
