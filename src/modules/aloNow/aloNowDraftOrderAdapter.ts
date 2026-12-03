@@ -108,9 +108,12 @@ export function buildAloNowDraftGraphqlRequest(input:DraftInput) {
   if (hasContact) {
     const address = input.shippingAddress;
 
+    // ALO_NOW_V4370_OPTIONAL_CONTACT
     if (!address ||
-        typeof input.email !== "string" ||
-        typeof input.phone !== "string") {
+        (input.email !== undefined &&
+         typeof input.email !== "string") ||
+        (input.phone !== undefined &&
+         typeof input.phone !== "string")) {
       throw new Error("INCOMPLETE_DRAFT_CONTACT");
     }
 
@@ -144,13 +147,14 @@ export function buildAloNowDraftGraphqlRequest(input:DraftInput) {
   // V4026_SHOPIFY_SHIPPING_PHONE
   // Verified with Shopify draftOrderCalculate:
   // top-level phone rejected; shippingAddress.phone accepted.
-  const {phone, ...shopifyInput} = preparedInput;
+  const {phone, email, ...shopifyInput} = preparedInput;
 
   return {
     query:ALO_NOW_DRAFT_CREATE_MUTATION,
     variables:{
       input:{
         ...shopifyInput,
+        ...(email ? {email} : {}),
         ...(shopifyInput.shippingAddress && phone
           ? {
               shippingAddress: {

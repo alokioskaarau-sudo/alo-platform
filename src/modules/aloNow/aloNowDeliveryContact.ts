@@ -95,17 +95,20 @@ export function validateAloNowDeliveryContact(
   const firstName = field(data, "firstName", 60);
   const lastName = field(data, "lastName", 60);
 
-  const email = field(data, "email", 254).toLowerCase();
+  // ALO_NOW_V4370_OPTIONAL_CONTACT
+  const email = field(
+    data, "email", 254, false
+  ).toLowerCase();
 
   if (
-    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    email !== "" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
   ) fail("INVALID_DELIVERY_EMAIL");
 
-  const rawPhone = field(data, "phone", 35);
+  const rawPhone = field(data, "phone", 35, false);
   const compactPhone = rawPhone.replace(/[\s().-]/g, "");
 
   if (
-    !/^(?:\+41|0041|0)[1-9]\d{8}$/.test(compactPhone)
+    rawPhone !== "" && !/^(?:\+41|0041|0)[1-9]\d{8}$/.test(compactPhone)
   ) fail("INVALID_DELIVERY_PHONE");
 
   const phone = compactPhone.startsWith("0041")
