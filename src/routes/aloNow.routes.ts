@@ -2322,6 +2322,56 @@ aloNowRouter.get(
           r.workspace,
           r.status,
           r.delivery_address,
+
+          -- ALO_NOW_V4358_INBOX_HISTORY
+
+          NULLIF(TRIM(CONCAT_WS(' ',
+            COALESCE(
+              r.delivery_contact->>'firstName',
+              r.delivery_contact->>'first_name'
+            ),
+            COALESCE(
+              r.delivery_contact->>'lastName',
+              r.delivery_contact->>'last_name'
+            )
+          )), '') AS contact_full_name,
+
+          COALESCE(
+            NULLIF(TRIM(CONCAT_WS(' ',
+              COALESCE(
+                r.delivery_contact->>'firstName',
+                r.delivery_contact->>'first_name'
+              ),
+              COALESCE(
+                r.delivery_contact->>'lastName',
+                r.delivery_contact->>'last_name'
+              )
+            )), ''),
+            NULLIF(r.delivery_contact->>'fullName',''),
+            NULLIF(r.delivery_contact->>'name',''),
+            NULLIF(r.delivery_contact->>'customerName','')
+          ) AS customer_name,
+
+          r.archived_at,
+          r.archive_reason,
+          payment.phase AS payment_phase,
+          payment.payment_method,
+          payment.shopify_order_id,
+          delivery.shopify_order_name,
+          delivery.delivery_status,
+          delivery.delivered_at,
+          delivery.cancelled_at,
+          workflow.pack_status,
+
+          COALESCE(
+            delivery.delivery_status='DELIVERED'
+            AND delivery.delivered_at IS NOT NULL
+            AND delivery.cancelled_at IS NULL
+            AND workflow.pack_status='COMPLETED'
+            AND payment.phase='PAYMENT_CONFIRMED',
+            false
+          ) AS completed_delivery,
+
             r.items,
           r.quote_status,
           r.road_distance_km,
@@ -2332,6 +2382,32 @@ aloNowRouter.get(
             offer.manual_offer_version,
           r.created_at
         FROM alo_now_order_requests r
+
+          LEFT JOIN LATERAL (
+            SELECT
+              p.phase,
+              p.payment_method,
+              p.shopify_order_id
+            FROM alo_now_payment_states p
+            WHERE p.request_id=r.id
+              AND (
+                SELECT COUNT(*)
+                FROM alo_now_payment_states pp
+                WHERE pp.request_id=r.id
+              )=1
+            LIMIT 1
+          ) payment ON TRUE
+
+          LEFT JOIN alo_now_deliveries delivery
+            ON delivery.shopify_order_id=
+              payment.shopify_order_id
+            AND delivery.fulfillment_workspace=
+              r.workspace
+
+          LEFT JOIN order_fulfillment_workflow workflow
+            ON workflow.shopify_order_id=
+              payment.shopify_order_id
+
           LEFT JOIN LATERAL (
             SELECT
               o.status AS manual_offer_status,
@@ -2348,6 +2424,14 @@ AND (
   ($2::boolean AND
 (
   r.archived_at IS NOT NULL
+  OR COALESCE(
+    delivery.delivery_status='DELIVERED'
+    AND delivery.delivered_at IS NOT NULL
+    AND delivery.cancelled_at IS NULL
+    AND workflow.pack_status='COMPLETED'
+    AND payment.phase='PAYMENT_CONFIRMED',
+    false
+  )
   OR r.status IN (
     'EXPIRED', 'REJECTED', 'CANCELLED',
     'DELIVERED', 'COMPLETED'
@@ -2391,6 +2475,14 @@ AND (
   OR
   (NOT $2::boolean
  AND r.archived_at IS NULL
+ AND NOT COALESCE(
+    delivery.delivery_status='DELIVERED'
+    AND delivery.delivered_at IS NOT NULL
+    AND delivery.cancelled_at IS NULL
+    AND workflow.pack_status='COMPLETED'
+    AND payment.phase='PAYMENT_CONFIRMED',
+    false
+  )
  AND NOT
 (
   r.status IN (
@@ -2434,7 +2526,15 @@ AND (
 )
 )
 )
-        ORDER BY r.created_at DESC
+        ORDER BY
+          CASE WHEN $2::boolean THEN
+            COALESCE(
+              delivery.delivered_at,
+              r.archived_at,
+              r.created_at
+            )
+          ELSE r.created_at END DESC,
+          r.id DESC
         LIMIT 100
       `, [allowedWorkspaces, archiveViewV3663B]);
 
@@ -2464,6 +2564,8 @@ AND (
           capacityByRequest.set(capacity.request_id, capacity);
         }
       }
+      res.setHeader("Cache-Control","no-store");
+
       return res.json({
         ok: true,
         requests: result.rows.map(row => {
