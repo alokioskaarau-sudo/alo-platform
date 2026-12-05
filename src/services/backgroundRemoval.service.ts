@@ -1,4 +1,8 @@
 import {
+  validateProductCutoutV4477
+} from "./productImageQuality.v4477.js";
+
+import {
   spawn,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
@@ -263,7 +267,11 @@ export async function removeBackgroundIsolated(
             return;
           }
 
-          finishResolve(output);
+          void validateProductCutoutV4477(output)
+      .then(()=>finishResolve(output))
+      .catch(()=>finishReject(
+        new Error("Ungültige Produktfreistellung.")
+      ));
         }
       );
 

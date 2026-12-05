@@ -1,3 +1,9 @@
+import {
+  normalizeProfileCandidateV4479
+} from "../services/productProfileScan.v4479.js";
+
+// ALO_V4481_PROFILE_PERSISTENCE
+
 import { db } from "./db.js";
 
 export type ProductAgeRequirement =
@@ -6,6 +12,9 @@ export type ProductAgeRequirement =
   | "AGE_18";
 
 export type ProductMasterInput = {
+
+  profileCandidate?:unknown;
+
   barcode: string;
   title: string;
   ageRequirement?: ProductAgeRequirement;
@@ -19,14 +28,14 @@ export type ProductMasterInput = {
   traces?: string[];
   servingSize?: string | null;
   servingRecommendation?: string | null;
-  caffeine?: string | null;
+  caffeine?: string | number | null;
   category?: string | null;
   subcategory?: string | null;
   country?: string | null;
   shortDescription?: string | null;
   descriptionHtml?: string | null;
   ingredients?: string | null;
-  allergens?: string | null;
+  allergens?: string | string[] | null;
   nutrition?: string | null;
   nutritionPer100?: unknown;
   dietary?: unknown;
@@ -42,11 +51,14 @@ export type ProductMasterInput = {
   sourceType?: string | null;
   sourceData?: unknown;
   aiDraft?: unknown;
+  commerce?: unknown;
+  expectedRowVersion?: string | null;
   reviewedBy?: string | null;
 };
 
 export type ProductMasterRecord = {
   id: number;
+  row_version?: string;
   barcode: string;
   title: string;
   age_requirement: ProductAgeRequirement;
@@ -140,7 +152,7 @@ export async function getProductById(
 ): Promise<ProductMasterRecord | null> {
   const result = await db.query<ProductMasterRecord>(
     `
-      SELECT *
+      SELECT *, xmin::text AS row_version
       FROM products
       WHERE id = $1
       LIMIT 1
@@ -164,6 +176,18 @@ export async function saveProduct(
       "PRODUCT_AGE_REQUIREMENT_REQUIRED_FOR_REVIEW"
     );
   }
+  const profileProvidedV4481=
+    Object.prototype.hasOwnProperty.call(
+      input,"profileCandidate"
+    );
+
+  const profileCandidateV4481=
+    profileProvidedV4481
+      ?normalizeProfileCandidateV4479(
+          input.profileCandidate
+        )
+      :null;
+
   const barcode = cleanBarcode(input.barcode);
   const title = cleanText(input.title)?.toUpperCase();
 
@@ -183,7 +207,7 @@ export async function saveProduct(
     const previousResult =
       await client.query<ProductMasterRecord>(
         `
-          SELECT *
+          SELECT *, xmin::text AS row_version
           FROM products
           WHERE barcode = $1
           FOR UPDATE
@@ -192,6 +216,20 @@ export async function saveProduct(
       );
 
     const previous = previousResult.rows[0] ?? null;
+
+    // ALO_V1117_ATOMIC_ROW_VERSION
+    // Vergleich innerhalb derselben Transaktion und Zeilensperre.
+    const expectedRowVersion = input.expectedRowVersion;
+
+    if (expectedRowVersion != null) {
+      if (
+        !previous ||
+        String(previous.row_version) !==
+          String(expectedRowVersion)
+      ) {
+        throw new Error("PRODUCT_VERSION_CONFLICT");
+      }
+    }
 
     if (previous) {
       await client.query(
@@ -262,13 +300,15 @@ export async function saveProduct(
             $1,$2,COALESCE($3::text, 'NONE'),
             CASE WHEN $4::boolean THEN NOW() ELSE NULL END,
             $5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,
-            $15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23::jsonb,
-            $24::jsonb,$25::jsonb,$26,$27,$28,$29,
-            $30,$31::jsonb,$32::jsonb,
-            'REVIEWED',$33,NOW(),$34,$35::jsonb,$36::jsonb,NOW()
+            $15,$16,$17,$18,$19,$20,$21,$22,$23::jsonb,
+            $24::jsonb,$25::jsonb,$26::jsonb,$27,$28,$29,
+            $30,$31::double precision,$32::jsonb,
+            $33::jsonb,'REVIEWED',$34,NOW(),$35,$36::jsonb,$37::jsonb,NOW()
           )
 
           ON CONFLICT (barcode)
+          -- ALO_V1115_PRESERVE_EXISTING_COLUMNS
+
           DO UPDATE SET
             title = EXCLUDED.title,
             age_requirement =
@@ -283,41 +323,41 @@ export async function saveProduct(
                   THEN NOW()
                 ELSE products.age_requirement_reviewed_at
               END,
-            brand = EXCLUDED.brand,
-            product_name = EXCLUDED.product_name,
-            flavor = EXCLUDED.flavor,
-            unit_size = EXCLUDED.unit_size,
-            net_weight = EXCLUDED.net_weight,
-            manufacturer = EXCLUDED.manufacturer,
-            traces = EXCLUDED.traces,
-            serving_size = EXCLUDED.serving_size,
-            serving_recommendation = EXCLUDED.serving_recommendation,
-            caffeine = EXCLUDED.caffeine,
-            category = EXCLUDED.category,
-            subcategory = EXCLUDED.subcategory,
-            country = EXCLUDED.country,
-            short_description = EXCLUDED.short_description,
-            description_html = EXCLUDED.description_html,
-            ingredients = EXCLUDED.ingredients,
-            allergens = EXCLUDED.allergens,
-            nutrition = EXCLUDED.nutrition,
-            nutrition_per_100 = EXCLUDED.nutrition_per_100,
-            dietary = EXCLUDED.dietary,
-            tags = EXCLUDED.tags,
-            search_keywords = EXCLUDED.search_keywords,
-            seo_title = EXCLUDED.seo_title,
-            seo_description = EXCLUDED.seo_description,
-            vendor = EXCLUDED.vendor,
-            product_type = EXCLUDED.product_type,
-            confidence = EXCLUDED.confidence,
-            field_confidence = EXCLUDED.field_confidence,
-            warnings = EXCLUDED.warnings,
+            brand = COALESCE(NULLIF(BTRIM(EXCLUDED.brand), ''), products.brand),
+            product_name = COALESCE(NULLIF(BTRIM(EXCLUDED.product_name), ''), products.product_name),
+            flavor = COALESCE(NULLIF(BTRIM(EXCLUDED.flavor), ''), products.flavor),
+            unit_size = COALESCE(NULLIF(BTRIM(EXCLUDED.unit_size), ''), products.unit_size),
+            net_weight = COALESCE(NULLIF(BTRIM(EXCLUDED.net_weight), ''), products.net_weight),
+            manufacturer = COALESCE(NULLIF(BTRIM(EXCLUDED.manufacturer), ''), products.manufacturer),
+            traces = CASE WHEN EXCLUDED.traces IS NULL OR EXCLUDED.traces IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.traces ELSE EXCLUDED.traces END,
+            serving_size = COALESCE(NULLIF(BTRIM(EXCLUDED.serving_size), ''), products.serving_size),
+            serving_recommendation = COALESCE(NULLIF(BTRIM(EXCLUDED.serving_recommendation), ''), products.serving_recommendation),
+            caffeine = COALESCE(NULLIF(BTRIM(EXCLUDED.caffeine), ''), products.caffeine),
+            category = COALESCE(NULLIF(BTRIM(EXCLUDED.category), ''), products.category),
+            subcategory = COALESCE(NULLIF(BTRIM(EXCLUDED.subcategory), ''), products.subcategory),
+            country = COALESCE(NULLIF(BTRIM(EXCLUDED.country), ''), products.country),
+            short_description = COALESCE(NULLIF(BTRIM(EXCLUDED.short_description), ''), products.short_description),
+            description_html = COALESCE(NULLIF(BTRIM(EXCLUDED.description_html), ''), products.description_html),
+            ingredients = COALESCE(NULLIF(BTRIM(EXCLUDED.ingredients), ''), products.ingredients),
+            allergens = COALESCE(NULLIF(BTRIM(EXCLUDED.allergens), ''), products.allergens),
+            nutrition = COALESCE(NULLIF(BTRIM(EXCLUDED.nutrition), ''), products.nutrition),
+            nutrition_per_100 = CASE WHEN EXCLUDED.nutrition_per_100 IS NULL OR EXCLUDED.nutrition_per_100 IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.nutrition_per_100 ELSE EXCLUDED.nutrition_per_100 END,
+            dietary = CASE WHEN EXCLUDED.dietary IS NULL OR EXCLUDED.dietary IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.dietary ELSE EXCLUDED.dietary END,
+            tags = CASE WHEN EXCLUDED.tags IS NULL OR EXCLUDED.tags IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.tags ELSE EXCLUDED.tags END,
+            search_keywords = CASE WHEN EXCLUDED.search_keywords IS NULL OR EXCLUDED.search_keywords IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.search_keywords ELSE EXCLUDED.search_keywords END,
+            seo_title = COALESCE(NULLIF(BTRIM(EXCLUDED.seo_title), ''), products.seo_title),
+            seo_description = COALESCE(NULLIF(BTRIM(EXCLUDED.seo_description), ''), products.seo_description),
+            vendor = COALESCE(NULLIF(BTRIM(EXCLUDED.vendor), ''), products.vendor),
+            product_type = COALESCE(NULLIF(BTRIM(EXCLUDED.product_type), ''), products.product_type),
+            confidence = COALESCE(EXCLUDED.confidence, products.confidence),
+            field_confidence = CASE WHEN EXCLUDED.field_confidence IS NULL OR EXCLUDED.field_confidence IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.field_confidence ELSE EXCLUDED.field_confidence END,
+            warnings = CASE WHEN EXCLUDED.warnings IS NULL OR EXCLUDED.warnings IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.warnings ELSE EXCLUDED.warnings END,
             review_status = EXCLUDED.review_status,
             reviewed_by = EXCLUDED.reviewed_by,
             reviewed_at = EXCLUDED.reviewed_at,
             source_type = EXCLUDED.source_type,
-            source_data = EXCLUDED.source_data,
-            ai_draft = EXCLUDED.ai_draft,
+            source_data = CASE WHEN EXCLUDED.source_data IS NULL OR EXCLUDED.source_data IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.source_data ELSE EXCLUDED.source_data END,
+            ai_draft = CASE WHEN EXCLUDED.ai_draft IS NULL OR EXCLUDED.ai_draft IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb) THEN products.ai_draft ELSE EXCLUDED.ai_draft END,
             updated_at = NOW()
 
           RETURNING *
@@ -338,14 +378,19 @@ export async function saveProduct(
           JSON.stringify(cleanArray(input.traces)),
           cleanText(input.servingSize),
           cleanText(input.servingRecommendation),
-          cleanText(input.caffeine),
+          typeof input.caffeine === "number" &&
+            Number.isFinite(input.caffeine)
+              ? String(input.caffeine)
+              : cleanText(input.caffeine),
           cleanText(input.category),
           cleanText(input.subcategory),
           cleanText(input.country),
           cleanText(input.shortDescription),
           cleanText(input.descriptionHtml),
           cleanText(input.ingredients),
-          cleanText(input.allergens),
+          Array.isArray(input.allergens)
+              ? cleanArray(input.allergens).join(", ") || null
+              : cleanText(input.allergens),
           cleanText(input.nutrition),
           JSON.stringify(input.nutritionPer100 ?? {}),
           JSON.stringify(input.dietary ?? {}),
@@ -367,9 +412,95 @@ export async function saveProduct(
         ]
       );
 
-    await client.query("COMMIT");
+      // ALO_V1114B_COMMERCE_AND_TYPES
+      // ALO_V1107_CANONICAL_PRODUCT_DATA
+      // Spalten und JSON-Produktzustand atomar speichern.
+      // Andere JSON-Eigenschaften bleiben erhalten.
+      const canonicalResult =
+        await client.query<ProductMasterRecord>(
+          `
+            UPDATE products
+            SET product_data =
+              (
+                CASE
+                  WHEN jsonb_typeof(product_data) = 'object'
+                    THEN product_data
+                  ELSE '{}'::jsonb
+                END
+              ) || (
+                -- ALO_V1108_NONEMPTY_JSON_GUARD
+                -- Nur ausgefüllte Werte übernehmen.
+                SELECT COALESCE(
+                  jsonb_object_agg(key, value),
+                  '{}'::jsonb
+                )
+                FROM jsonb_each(jsonb_build_object(
+              'title', title,
+              'barcode', barcode,
+              'brand', brand,
+              'productName', product_name,
+              'flavor', flavor,
+              'unitSize', unit_size,
+              'netWeight', net_weight,
+              'manufacturer', manufacturer,
+              'traces', traces,
+              'servingSize', serving_size,
+              'servingRecommendation', serving_recommendation,
+              'caffeine', caffeine,
+              'category', category,
+              'subcategory', subcategory,
+              'country', country,
+              'shortDescription', short_description,
+              'descriptionHtml', description_html,
+              'ingredients', ingredients,
+              'allergens', allergens,
+              'nutrition', nutrition,
+              'nutritionPer100', nutrition_per_100,
+              'dietary', dietary,
+              'tags', tags,
+              'searchKeywords', search_keywords,
+              'seoTitle', seo_title,
+              'seoDescription', seo_description,
+              'vendor', vendor,
+              'productType', product_type,
+              'confidence', confidence,
+              'fieldConfidence', field_confidence,
+              'warnings', warnings,
+              'commerce', $2::jsonb
+                )) AS fields(key, value)
+                WHERE value NOT IN (
+                  'null'::jsonb,
+                  '""'::jsonb,
+                  '[]'::jsonb,
+                  '{}'::jsonb
+                )
+              )
+              || CASE
+                WHEN $3::boolean
+                  THEN jsonb_build_object(
+                    'profileCandidate',
+                    $4::jsonb
+                  )
+                ELSE '{}'::jsonb
+              END
+            WHERE id = $1
+            RETURNING *, xmin::text AS row_version
+          `,
+          [
+            result.rows[0].id,
+            JSON.stringify(input.commerce ?? null),
+            profileProvidedV4481,
+            JSON.stringify(profileCandidateV4481),
+          ]
+        );
 
-    return result.rows[0];
+      if (canonicalResult.rowCount !== 1) {
+        throw new Error("PRODUCT_DATA_SYNC_FAILED");
+      }
+
+      await client.query("COMMIT");
+
+      return canonicalResult.rows[0];
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;

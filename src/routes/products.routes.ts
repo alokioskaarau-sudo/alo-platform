@@ -1012,6 +1012,21 @@ productsRouter.patch(
       const input = {
         barcode: existingBarcode,
 
+        // ALO_V4481_PROFILE_UPDATE
+
+        ...(Object.prototype.hasOwnProperty.call(
+          req.body,"profileCandidate"
+        )?{
+          profileCandidate:req.body.profileCandidate
+        }:{}),
+
+
+        // ALO_V1117_ATOMIC_ROW_VERSION
+        expectedRowVersion:
+          req.body.expectedRowVersion == null
+            ? null
+            : String(req.body.expectedRowVersion),
+
         title:
           req.body.title ??
           existing.title,
@@ -1039,6 +1054,36 @@ productsRouter.patch(
         unitSize:
           req.body.unitSize ??
           existing.unit_size,
+        // ALO_V1114B_COMMERCE_AND_TYPES
+        commerce:
+          req.body.commerce ??
+          (
+            existing as typeof existing & {
+              product_data?: { commerce?: unknown };
+            }
+          ).product_data?.commerce ??
+          null,
+
+
+        // ALO_V1107_PATCH_MISSING_FIELDS
+        netWeight:
+          req.body.netWeight ?? existing.net_weight,
+
+        manufacturer:
+          req.body.manufacturer ?? existing.manufacturer,
+
+        traces:
+          req.body.traces ?? existing.traces,
+
+        servingSize:
+          req.body.servingSize ?? existing.serving_size,
+
+        servingRecommendation:
+          req.body.servingRecommendation ??
+          existing.serving_recommendation,
+
+        caffeine:
+          req.body.caffeine ?? existing.caffeine,
 
         category:
           req.body.category ??
@@ -1172,7 +1217,10 @@ productsRouter.patch(
         "Produkt konnte nicht aktualisiert werden.";
 
       const status =
-        message === "PRODUCT_IDENTITY_MISMATCH"
+        (
+          message === "PRODUCT_IDENTITY_MISMATCH" ||
+          message === "PRODUCT_VERSION_CONFLICT"
+        )
           ? 409
           : message === "Barcode fehlt." ||
             message === "Produkttitel fehlt."
