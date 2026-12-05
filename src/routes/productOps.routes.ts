@@ -1,3 +1,7 @@
+import {
+  createDocumentationImageV4509
+} from "../services/productDocumentationImage.v4509.js";
+
 import aloMhdRouter from "./aloMhd.routes.js";
 import {
   getShopifyOnlineInventory,
@@ -2230,6 +2234,253 @@ router.post(
   }
 );
 
+
+// ALO_V4513_DOCUMENTATION_API
+// Private internal photographic records.
+// No public image or Shopify synchronization.
+
+const documentationUploadV4513 = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+    files: 1,
+    fields: 0,
+    parts: 2
+  }
+});
+
+let documentationBusyV4513 = false;
+
+router.post(
+  "/api/product-master/:id/documentation/:photoType",
+  requireStaffAuth,
+
+  (req, res, next) => {
+    const actor = getStaffUser(res);
+
+    if (
+      !actor?.active ||
+      !actor.approvedAt ||
+      actor.role !== "ADMIN"
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: "DOCUMENTATION_ACCESS_DENIED"
+      });
+      return;
+    }
+
+    next();
+  },
+
+  // ALO_V4518_UPLOAD_LIMIT
+  (req, res, next) => {
+    if (documentationBusyV4513) {
+      res.status(429).json({
+        ok: false,
+        error: "DOCUMENTATION_PROCESSOR_BUSY"
+      });
+      return;
+    }
+
+    documentationBusyV4513 = true;
+
+    documentationUploadV4513.single("image")(
+      req, res, (error) => {
+        if (error || req.aborted || res.destroyed) {
+          documentationBusyV4513 = false;
+
+          if (!res.destroyed && !res.headersSent) {
+            res.status(400).json({
+              ok: false,
+              error: "DOCUMENTATION_UPLOAD_INVALID"
+            });
+          }
+
+          return;
+        }
+
+        next();
+      }
+    );
+  },
+
+  async (req, res) => {
+
+    res.set("Cache-Control", "private, no-store");
+
+    const photoType = String(req.params.photoType);
+    const productId = String(req.params.id);
+
+    if (
+      !["FRONT", "BACK", "DETAIL"].includes(photoType) ||
+      !/^[1-9][0-9]{0,18}$/.test(productId) ||
+      BigInt(productId) > 9223372036854775807n ||
+      !req.file?.buffer
+    ) {
+      documentationBusyV4513 = false;
+      res.status(400).json({
+        ok: false,
+        error: "INVALID_DOCUMENTATION_REQUEST"
+      });
+      return;
+    }
+
+    try {
+
+      const product = await getProduct(productId);
+
+      if (!product) {
+        res.status(404).json({
+          ok: false,
+          error: "PRODUCT_NOT_FOUND"
+        });
+        return;
+      }
+
+      let image: Buffer;
+
+      try {
+        image = await createDocumentationImageV4509(
+          req.file.buffer
+        );
+      } catch {
+        res.status(422).json({
+          ok: false,
+          error: "INVALID_DOCUMENTATION_IMAGE"
+        });
+        return;
+      }
+
+      if (
+        image.length === 0 ||
+        image.length > 10485760
+      ) {
+        res.status(422).json({
+          ok: false,
+          error: "DOCUMENTATION_IMAGE_SIZE_INVALID"
+        });
+        return;
+      }
+
+      await db.query(
+        `
+          INSERT INTO alo_product_documentation_v4510 (
+            product_id,
+            photo_type,
+            image_data
+          )
+          VALUES ($1, $2, $3)
+          ON CONFLICT (product_id, photo_type)
+          DO UPDATE SET
+            image_data = EXCLUDED.image_data,
+            updated_at = NOW()
+        `,
+        [product.id, photoType, image]
+      );
+
+      res.json({
+        ok: true,
+        storedInternally: true,
+        productId: String(product.id),
+        photoType,
+        width: 1024,
+        height: 1024,
+        mimeType: "image/png",
+        shopifySynced: false,
+        publicationAuthorized: false
+      });
+
+    } catch {
+
+      res.status(500).json({
+        ok: false,
+        error: "DOCUMENTATION_SAVE_FAILED"
+      });
+
+    } finally {
+
+      documentationBusyV4513 = false;
+
+    }
+  }
+);
+
+router.get(
+  "/api/product-master/:id/documentation/:photoType",
+  requireStaffAuth,
+
+  async (req, res) => {
+
+    res.set("Cache-Control", "private, no-store");
+
+    const actor = getStaffUser(res);
+
+    if (
+      !actor?.active ||
+      !actor.approvedAt ||
+      actor.role !== "ADMIN"
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: "DOCUMENTATION_ACCESS_DENIED"
+      });
+      return;
+    }
+
+    const photoType = String(req.params.photoType);
+    const productId = String(req.params.id);
+
+    if (
+      !["FRONT", "BACK", "DETAIL"].includes(photoType) ||
+      !/^[1-9][0-9]{0,18}$/.test(productId) ||
+      BigInt(productId) > 9223372036854775807n
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: "INVALID_DOCUMENTATION_REQUEST"
+      });
+      return;
+    }
+
+    try {
+
+      const result = await db.query(
+        `
+          SELECT image_data
+          FROM alo_product_documentation_v4510
+          WHERE product_id = $1
+            AND photo_type = $2
+          LIMIT 1
+        `,
+        [productId, photoType]
+      );
+
+      const image = result.rows[0]?.image_data;
+
+      if (!Buffer.isBuffer(image)) {
+        res.status(404).json({
+          ok: false,
+          error: "DOCUMENTATION_NOT_FOUND"
+        });
+        return;
+      }
+
+      res.set("Content-Type", "image/png");
+      res.set("X-Content-Type-Options", "nosniff");
+
+      res.send(image);
+
+    } catch {
+
+      res.status(500).json({
+        ok: false,
+        error: "DOCUMENTATION_READ_FAILED"
+      });
+
+    }
+  }
+);
 
 router.post(
   "/api/product-master/:id/image",
