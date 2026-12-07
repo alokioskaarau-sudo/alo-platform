@@ -19,6 +19,14 @@ import type {
   AgentResult
 } from "./catalogAgent.runtime.js";
 
+import {
+  readCatalogMemory
+} from "./catalogAgent.memory.js";
+
+import {
+  analyzeCatalogMemory
+} from "./catalogAgent.memoryAnalysis.js";
+
 export async function reconcileLiveCatalog(
   mode: AgentMode
 ): Promise<AgentResult> {
@@ -42,6 +50,74 @@ export async function reconcileLiveCatalog(
   const shopify = await readShopifyCatalog();
 
   const core = await readCatalogCore();
+
+  // ALO_V4733D_MEMORY_INTEGRATION
+
+  const memory = await readCatalogMemory();
+
+  const memoryReport = analyzeCatalogMemory(
+    shopify,
+    core,
+    memory
+  );
+
+  console.log(JSON.stringify({
+
+    component: "ALO_BRAIN_CATALOG",
+
+    event: "MEMORY_ANALYZED",
+
+    version: "V4733D",
+
+    mode,
+
+    memoryRows: memoryReport.memoryRows,
+
+    counts: memoryReport.counts,
+
+    correctionProposals:
+      memoryReport.corrections.length,
+
+    mysteryProducts:
+      memoryReport.mystery.length,
+
+    automaticWritesAllowed: 0
+
+  }));
+
+  for (const correction of memoryReport.corrections) {
+
+    console.log(JSON.stringify({
+
+      component: "ALO_BRAIN_CATALOG",
+
+      event: "CORRECTION_PROPOSAL",
+
+      version: "V4733D",
+
+      ...correction
+
+    }));
+
+  }
+
+  for (const box of memoryReport.mystery) {
+
+    console.log(JSON.stringify({
+
+      component: "ALO_BRAIN_CATALOG",
+
+      event: "MYSTERY_PRODUCT_ANALYZED",
+
+      version: "V4733D",
+
+      ...box
+
+    }));
+
+  }
+
+
 
   const report = analyzeLiveCatalog(
     shopify,
