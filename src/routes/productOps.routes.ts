@@ -1,4 +1,9 @@
 import {
+  canConfirmProductAgeReview,
+  requiresProductAgeReviewAuthorization
+} from "../modules/productOps/productAgeAuthorization.v4745.js";
+
+import {
   resolveProductAgeEvidence
 } from "../modules/productOps/productAgeEvidence.v4745.js";
 
@@ -1196,8 +1201,26 @@ router.post(
             "ALO STAFF"
         );
 
+      // ALO_V4745C_AGE_REVIEW_AUTHORIZATION
       const ageRequirementReviewed =
         req.body?.ageRequirementReviewed === true;
+
+      if (
+        requiresProductAgeReviewAuthorization(
+          ageRequirementReviewed
+        ) &&
+        !canConfirmProductAgeReview(
+          getStaffUser(res)
+        )
+      ) {
+        res.status(403).json({
+          ok: false,
+          code: "PRODUCT_AGE_REVIEW_FORBIDDEN",
+          error:
+            "Altersklassifizierungen dürfen nur durch autorisierte Administratoren bestätigt werden."
+        });
+        return;
+      }
 
       const ageRequirement =
         req.body?.ageRequirement;
@@ -1572,8 +1595,26 @@ router.put(
           "ALO STAFF"
         );
 
+      // ALO_V4745C_AGE_REVIEW_AUTHORIZATION
       const ageRequirementReviewed =
         req.body?.ageRequirementReviewed === true;
+
+      if (
+        requiresProductAgeReviewAuthorization(
+          ageRequirementReviewed
+        ) &&
+        !canConfirmProductAgeReview(
+          getStaffUser(res)
+        )
+      ) {
+        res.status(403).json({
+          ok: false,
+          code: "PRODUCT_AGE_REVIEW_FORBIDDEN",
+          error:
+            "Altersklassifizierungen dürfen nur durch autorisierte Administratoren bestätigt werden."
+        });
+        return;
+      }
 
       const ageRequirement =
         req.body?.ageRequirement;
