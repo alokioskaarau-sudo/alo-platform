@@ -1,4 +1,8 @@
 import {
+  buildCollectionIntelligencePlan
+} from "./catalogAgent.collectionPlan.js";
+
+import {
   analyzeCatalogCoverage
 } from "./catalogAgent.coverage.js";
 
@@ -104,6 +108,35 @@ export async function reconcileLiveCatalog(
   // ALO_V4733D_MEMORY_INTEGRATION
 
   const memory = await readCatalogMemory();
+
+  // ALO_V4738A_COLLECTION_PLAN
+  const collectionPlan =
+    buildCollectionIntelligencePlan(
+      shopify,
+      core,
+      memory
+    );
+
+  console.log(JSON.stringify({
+    component: "ALO_BRAIN_CATALOG",
+    event: "COLLECTION_INTELLIGENCE_ANALYZED",
+    version: collectionPlan.version,
+    total: collectionPlan.total,
+    counts: collectionPlan.counts,
+    proposals: collectionPlan.proposals.length,
+    automaticWritesAllowed: 0
+  }));
+
+  for (const proposal of collectionPlan.proposals) {
+    console.log(JSON.stringify({
+      component: "ALO_BRAIN_CATALOG",
+      event: "COLLECTION_ASSIGNMENT_PROPOSED",
+      version: collectionPlan.version,
+      ...proposal
+    }));
+  }
+
+
 
   // ALO_V4734B_ASSIGNMENT_SHADOW
 
