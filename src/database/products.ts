@@ -1,4 +1,8 @@
 import {
+  decideProductAgeUpdate
+} from "../modules/productOps/productAgeAuthorization.v4745.js";
+
+import {
   normalizeProfileCandidateV4479
 } from "../services/productProfileScan.v4479.js";
 
@@ -164,7 +168,8 @@ export async function getProductById(
 }
 
 export async function saveProduct(
-  input: ProductMasterInput
+  input: ProductMasterInput,
+  actor?: unknown
 ): Promise<ProductMasterRecord> {
   if (
     input.ageRequirementReviewed === true &&
@@ -216,6 +221,37 @@ export async function saveProduct(
       );
 
     const previous = previousResult.rows[0] ?? null;
+
+    // ALO_V4745G_AUTHORITATIVE_AGE_WRITE
+    // Authorize against the locked database row,
+    // never against client-provided review metadata.
+
+    const ageDecisionV4745 =
+      decideProductAgeUpdate({
+        actor,
+        requestedReview:
+          input.ageRequirementReviewed,
+        requestedAge:
+          input.ageRequirement,
+        existingAge:
+          previous?.age_requirement,
+        existingReviewedAt:
+          previous?.age_requirement_reviewed_at
+      });
+
+    if (ageDecisionV4745 === "FORBIDDEN") {
+      throw new Error("PRODUCT_AGE_REVIEW_FORBIDDEN");
+    }
+
+    if (ageDecisionV4745 === "INVALID") {
+      throw new Error(
+        "PRODUCT_AGE_REQUIREMENT_REQUIRED_FOR_REVIEW"
+      );
+    }
+
+    const confirmAgeV4745 =
+      ageDecisionV4745 === "CONFIRM";
+
 
     // ALO_V1117_ATOMIC_ROW_VERSION
     // Vergleich innerhalb derselben Transaktion und Zeilensperre.
@@ -365,10 +401,10 @@ export async function saveProduct(
         [
           barcode,
           title,
-          input.ageRequirementReviewed === true
+          confirmAgeV4745
             ? input.ageRequirement ?? null
             : null,
-          input.ageRequirementReviewed === true,
+          confirmAgeV4745,
           cleanText(input.brand),
           cleanText(input.productName),
           cleanText(input.flavor),

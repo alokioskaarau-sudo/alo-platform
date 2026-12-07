@@ -8,6 +8,7 @@ import {
 
 import {
   requireStaffAuth,
+  getStaffUser,
 } from "../middleware/staffAuth.js";
 
 import {
@@ -1187,7 +1188,7 @@ productsRouter.patch(
       };
 
       const product =
-        await saveProduct(input);
+        await saveProduct(input, getStaffUser(res));
 
       /*
        * Defense in depth:
@@ -1207,6 +1208,28 @@ productsRouter.patch(
         product,
       });
     } catch (error: any) {
+      if (
+        error instanceof Error &&
+        error.message === "PRODUCT_AGE_REVIEW_FORBIDDEN"
+      ) {
+        return res.status(403).json({
+          ok: false,
+          code: "PRODUCT_AGE_REVIEW_FORBIDDEN",
+          error: "Eine neue Altersbestätigung erfordert einen Administrator."
+        });
+      }
+
+      if (
+        error instanceof Error &&
+        error.message === "PRODUCT_AGE_REQUIREMENT_REQUIRED_FOR_REVIEW"
+      ) {
+        return res.status(400).json({
+          ok: false,
+          code: "PRODUCT_AGE_REQUIREMENT_REQUIRED_FOR_REVIEW",
+          error: "Ungültige Altersklassifizierung."
+        });
+      }
+
       console.error(
         "Product update error:",
         error
@@ -1247,13 +1270,35 @@ productsRouter.post(
         });
       }
 
-      const product = await saveProduct(req.body);
+      const product = await saveProduct(req.body, getStaffUser(res));
 
       return res.status(201).json({
         ok: true,
         product,
       });
     } catch (error: any) {
+      if (
+        error instanceof Error &&
+        error.message === "PRODUCT_AGE_REVIEW_FORBIDDEN"
+      ) {
+        return res.status(403).json({
+          ok: false,
+          code: "PRODUCT_AGE_REVIEW_FORBIDDEN",
+          error: "Eine neue Altersbestätigung erfordert einen Administrator."
+        });
+      }
+
+      if (
+        error instanceof Error &&
+        error.message === "PRODUCT_AGE_REQUIREMENT_REQUIRED_FOR_REVIEW"
+      ) {
+        return res.status(400).json({
+          ok: false,
+          code: "PRODUCT_AGE_REQUIREMENT_REQUIRED_FOR_REVIEW",
+          error: "Ungültige Altersklassifizierung."
+        });
+      }
+
       console.error("Product save error:", error);
 
       const message =
