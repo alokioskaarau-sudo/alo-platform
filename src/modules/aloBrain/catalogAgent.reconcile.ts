@@ -27,6 +27,10 @@ import {
   analyzeCatalogMemory
 } from "./catalogAgent.memoryAnalysis.js";
 
+import {
+  buildAssignmentPlan
+} from "./catalogAgent.assignment.js";
+
 export async function reconcileLiveCatalog(
   mode: AgentMode
 ): Promise<AgentResult> {
@@ -54,6 +58,58 @@ export async function reconcileLiveCatalog(
   // ALO_V4733D_MEMORY_INTEGRATION
 
   const memory = await readCatalogMemory();
+
+  // ALO_V4734B_ASSIGNMENT_SHADOW
+
+  const assignments = buildAssignmentPlan(
+    shopify,
+    core,
+    memory
+  );
+
+  console.log(JSON.stringify({
+
+    component: "ALO_BRAIN_CATALOG",
+
+    event: "ASSIGNMENT_PLAN_ANALYZED",
+
+    version: "V4734B",
+
+    mode,
+
+    scanned: assignments.scanned,
+
+    counts: assignments.counts,
+
+    candidates: assignments.candidates,
+
+    planned: assignments.operations.length,
+
+    deferred: assignments.deferred,
+
+    automaticWritesAllowed: 0
+
+  }));
+
+  for (const operation of assignments.operations) {
+
+    console.log(JSON.stringify({
+
+      component: "ALO_BRAIN_CATALOG",
+
+      event: "ASSIGNMENT_CANDIDATE",
+
+      version: "V4734B",
+
+      ...operation,
+
+      automaticWriteAllowed: false
+
+    }));
+
+  }
+
+
 
   const memoryReport = analyzeCatalogMemory(
     shopify,
