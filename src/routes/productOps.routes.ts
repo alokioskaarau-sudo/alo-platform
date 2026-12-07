@@ -1,7 +1,8 @@
 
 import {
   readProductIntelligence,
-  intelligenceRuntimeFlags
+  intelligenceRuntimeFlags,
+  canReadProductIntelligence
 } from "../modules/aloBrain/catalogAgent.productIntelligence.js";
 
 import {
@@ -91,11 +92,7 @@ router.get(
 
     const actor = getStaffUser(res);
 
-    if (
-      !actor?.active ||
-      String(actor.role ?? "")
-        .toUpperCase() !== "ADMIN"
-    ) {
+    if (!canReadProductIntelligence(actor)) {
       res.status(403).json({
         ok:false,
         error:"Administratorberechtigung erforderlich."
