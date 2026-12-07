@@ -1,4 +1,8 @@
 import {
+  readCatalogInventory
+} from "./catalogAgent.inventoryReader.js";
+
+import {
   readShopifyCatalog
 } from "./catalogAgent.shopify.js";
 
@@ -20,6 +24,7 @@ export const readProductIntelligence =
   createIntelligenceReader({
     readShopify:readShopifyCatalog,
     readCore:readCatalogCore,
+    readInventory:readCatalogInventory,
     now:Date.now
   });
 

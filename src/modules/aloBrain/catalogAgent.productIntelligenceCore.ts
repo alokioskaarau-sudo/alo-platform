@@ -1,3 +1,8 @@
+import {
+  analyzeProductInventory,
+  type InventorySourceRow
+} from "./catalogAgent.inventory.js";
+
 import type {
   readShopifyCatalog
 } from "./catalogAgent.shopify.js";
@@ -13,7 +18,7 @@ import {
 
 
 export const PRODUCT_INTELLIGENCE_VERSION =
-  "V4740D";
+  "V4741B";
 
 const CACHE_TTL_MS = 120000;
 
@@ -44,7 +49,8 @@ function ageValue(value: unknown) {
 export function buildProductIntelligence(
   shopify: CatalogRows,
   core: CoreRows,
-  now = Date.now()
+  now = Date.now(),
+  inventoryRows: InventorySourceRow[] = []
 ) {
   const coverage =
     analyzeCatalogCoverage(shopify,core);
@@ -81,6 +87,24 @@ export function buildProductIntelligence(
     AGE_18:0,
     UNKNOWN:0
   };
+
+  const inventoryIndex = new Map<
+    string,
+    InventorySourceRow[]
+  >();
+
+  for (const stock of inventoryRows) {
+
+    const id = String(stock.product_id).trim();
+
+    const entries =
+      inventoryIndex.get(id) ?? [];
+
+    entries.push(stock);
+
+    inventoryIndex.set(id,entries);
+
+  }
 
   const rows = coverage.rows.map(row => {
     const id = normalizeId(row.id);
@@ -136,6 +160,56 @@ export function buildProductIntelligence(
         ? product.totalInventory
         : null;
 
+    const coreId =
+      unique?.id ?? null;
+
+    const recordedStock =
+      analyzeProductInventory(
+        coreId,
+        coreId === null
+          ? []
+          : inventoryIndex.get(
+              String(coreId).trim()
+            ) ?? [],
+        now
+      );
+
+    // Recorded stock is not live Shopify stock.
+    // Online snapshots may overlap physical stock.
+    // Therefore do not advertise a combined total.
+
+    const locationEvidence = {
+
+      ...recordedStock,
+
+      totalQuantity:null,
+
+      locationVerified:false,
+
+      availableAtAnyLocation:null,
+
+      snapshotOnly:true,
+
+      onlineLiveVerified:false,
+
+      physicalStockVerified:false,
+
+      locations:
+        recordedStock.locations.map(location=>({
+
+          ...location,
+
+          source:
+            "ALO_CORE_STOCK_SNAPSHOT" as const,
+
+          liveVerified:false,
+
+          deliveryAvailabilityVerified:false
+
+        }))
+
+    };
+
     return {
       id: row.id,
 
@@ -184,7 +258,9 @@ export function buildProductIntelligence(
       inventory:{
         shopifyTotal:totalInventory,
 
-        locationVerified:false
+        locationVerified:false,
+
+        recordedStock:locationEvidence
       },
 
       issues:row.issues,
@@ -225,6 +301,11 @@ export function createIntelligenceReader(
   deps:{
     readShopify:()=>Promise<CatalogRows>;
     readCore:()=>Promise<CoreRows>;
+
+    readInventory?:(
+      coreIds:Array<string | number>
+    )=>Promise<InventorySourceRow[]>;
+
     now:()=>number;
   }
 ) {
@@ -254,11 +335,19 @@ export function createIntelligenceReader(
         const core =
           await deps.readCore();
 
+        const inventoryRows =
+          deps.readInventory
+            ? await deps.readInventory(
+                core.map(row=>row.id)
+              )
+            : [];
+
         const snapshot =
           buildProductIntelligence(
             shopify,
             core,
-            deps.now()
+            deps.now(),
+            inventoryRows
           );
 
         cache = snapshot;
