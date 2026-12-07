@@ -1,3 +1,9 @@
+
+import {
+  readProductIntelligence,
+  intelligenceRuntimeFlags
+} from "../modules/aloBrain/catalogAgent.productIntelligence.js";
+
 import {
   createDocumentationImageV4509
 } from "../services/productDocumentationImage.v4509.js";
@@ -70,6 +76,69 @@ router.use((req, res, next) => {
 
   return requireStaffAuth(req, res, next);
 });
+
+
+// ALO_V4740D_PRODUCT_INTELLIGENCE
+// Internal read-only reporting.
+// Existing staff authentication remains mandatory.
+
+router.get(
+  "/api/product-ops/brain/intelligence",
+
+  async (_req, res) => {
+
+    res.set("Cache-Control", "private, no-store");
+
+    const actor = getStaffUser(res);
+
+    if (
+      !actor?.active ||
+      String(actor.role ?? "")
+        .toUpperCase() !== "ADMIN"
+    ) {
+      res.status(403).json({
+        ok:false,
+        error:"Administratorberechtigung erforderlich."
+      });
+
+      return;
+    }
+
+    if (
+      process.env.ALO_BRAIN_CATALOG_ENABLED !== "1"
+    ) {
+      res.status(503).json({
+        ok:false,
+        error:"ALO Brain Kataloganalyse deaktiviert."
+      });
+
+      return;
+    }
+
+    try {
+      const snapshot =
+        await readProductIntelligence();
+
+      res.json({
+        ok:true,
+        ...snapshot,
+        runtime:intelligenceRuntimeFlags()
+      });
+
+    } catch {
+
+      console.error(
+        "ALO_BRAIN_INTELLIGENCE_READ_FAILED"
+      );
+
+      res.status(503).json({
+        ok:false,
+        error:"Kataloganalyse momentan nicht verfügbar."
+      });
+    }
+  }
+);
+
 
 const productStudioOpenAI = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
