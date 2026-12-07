@@ -722,13 +722,21 @@ export async function completeAloNowDelivery(
       };
     }
 
-    if (
-      delivery.age_requirement !== "NONE" &&
-      delivery.age_verification_status !==
-        "VERIFIED_ONLINE" &&
-      delivery.age_verification_status !==
-        "VERIFIED_AT_HANDOFF"
-    ) {
+    // ALO_V4644_STRICT_DATABASE_COMPLETION
+    const ordinaryDelivery =
+      delivery.age_requirement === "NONE" &&
+      delivery.requires_age_check === false &&
+      delivery.age_verification_status === "NOT_REQUIRED";
+
+    const verifiedHandoff =
+      ["AGE_16", "AGE_18"].includes(delivery.age_requirement) &&
+      delivery.requires_age_check === true &&
+      delivery.age_verification_status === "VERIFIED_AT_HANDOFF" &&
+      delivery.age_verification_method === "ID_CHECK" &&
+      delivery.age_verified_at != null &&
+      delivery.age_verified_by_driver_user_id === staffUserId;
+
+    if (!ordinaryDelivery && !verifiedHandoff) {
       await client.query("ROLLBACK");
 
       return {
@@ -758,10 +766,18 @@ export async function completeAloNowDelivery(
             AND delivery_status =
               'ON_THE_WAY'
             AND (
-              age_requirement = 'NONE'
-              OR age_verification_status IN (
-                'VERIFIED_ONLINE',
-                'VERIFIED_AT_HANDOFF'
+              (
+                age_requirement = 'NONE'
+                AND requires_age_check = FALSE
+                AND age_verification_status = 'NOT_REQUIRED'
+              )
+              OR (
+                age_requirement IN ('AGE_16', 'AGE_18')
+                AND requires_age_check = TRUE
+                AND age_verification_status = 'VERIFIED_AT_HANDOFF'
+                AND age_verification_method = 'ID_CHECK'
+                AND age_verified_at IS NOT NULL
+                AND age_verified_by_driver_user_id = $2
               )
             )
           RETURNING
@@ -843,7 +859,13 @@ export type VerifyAloNowAgeAtHandoffResult =
 
 export async function verifyAloNowAgeAtHandoff(
   shopifyOrderId: string,
-  staffUserId: string
+  staffUserId: string,
+  evidence: {
+    birthDate: string;
+    originalDocumentChecked: boolean;
+    identityMatchesRecipient: boolean;
+    documentValid: boolean;
+  }
 ): Promise<VerifyAloNowAgeAtHandoffResult> {
   const client = await db.connect();
 
@@ -921,32 +943,66 @@ export async function verifyAloNowAgeAtHandoff(
       };
     }
 
-    if (
-      delivery.age_verification_status ===
-        "VERIFIED_ONLINE" ||
-      delivery.age_verification_status ===
-        "VERIFIED_AT_HANDOFF"
-    ) {
-      await client.query("COMMIT");
 
-      return {
-        ok: true,
-        delivery,
-        alreadyVerified: true,
-      };
+    // V1624B_AGE_GUARD
+    // Server-controlled Swiss date and delivery requirement.
+    // Never persist the birth date.
+    const {decideAgeAtHandoffV1623} = await import(
+      "../modules/aloNow/aloNowAgeDecision.v1623.js"
+    );
+
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Europe/Zurich",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+
+    const datePart = (type: string) =>
+      parts.find(p => p.type === type)?.value ?? "";
+
+    const swissToday = [
+      datePart("year"),
+      datePart("month"),
+      datePart("day"),
+    ].join("-");
+
+    const decision = decideAgeAtHandoffV1623({
+      requirement: delivery.age_requirement,
+      birthDate: evidence?.birthDate,
+      todaySwissDate: swissToday,
+      originalDocumentChecked:
+        evidence?.originalDocumentChecked === true,
+      identityMatchesRecipient:
+        evidence?.identityMatchesRecipient === true,
+      documentValid:
+        evidence?.documentValid === true,
+    });
+
+    if (!decision.allowed ||
+        decision.status !== "VERIFIED") {
+      throw new Error("AGE_EVIDENCE_REJECTED");
     }
-
+    // ALO_V4631: never reuse another driver's proof or a closed stop.
     if (
-      delivery.delivery_status !==
-      "ON_THE_WAY"
+      delivery.delivery_status !== "ON_THE_WAY" ||
+      delivery.requires_age_check !== true
     ) {
       await client.query("ROLLBACK");
+      return {ok:false, reason:"INVALID_STATUS", delivery};
+    }
 
-      return {
-        ok: false,
-        reason: "INVALID_STATUS",
-        delivery,
-      };
+    if (delivery.age_verification_status === "VERIFIED_AT_HANDOFF") {
+      if (
+        delivery.age_verified_by_driver_user_id !== staffUserId ||
+        delivery.age_verification_method !== "ID_CHECK" ||
+        delivery.age_verified_at == null
+      ) {
+        await client.query("ROLLBACK");
+        return {ok:false, reason:"INVALID_STATUS", delivery};
+      }
+      await client.query("COMMIT");
+      return {ok:true, delivery, alreadyVerified:true};
     }
 
     const verifiedResult =
@@ -968,6 +1024,7 @@ export async function verifyAloNowAgeAtHandoff(
             AND assigned_driver_user_id = $2
             AND delivery_status =
               'ON_THE_WAY'
+            AND requires_age_check = TRUE
             AND age_requirement IN (
               'AGE_16',
               'AGE_18'

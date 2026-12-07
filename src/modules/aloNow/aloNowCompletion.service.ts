@@ -55,19 +55,23 @@ export async function completeAloNowDeliveryForDriver(
     );
   }
 
-  const ageVerificationRequired =
-    delivery.age_requirement !== "NONE";
+  // ALO_V4639_STRICT_COMPLETION_GUARD
+  const ordinaryDelivery =
+    delivery.age_requirement === "NONE" &&
+    delivery.requires_age_check === false &&
+    delivery.age_verification_status === "NOT_REQUIRED";
 
-  const ageVerificationComplete =
-    delivery.age_verification_status ===
-      "VERIFIED_ONLINE" ||
-    delivery.age_verification_status ===
-      "VERIFIED_AT_HANDOFF";
+  const verifiedHandoff =
+    ["AGE_16", "AGE_18"].includes(delivery.age_requirement) &&
+    delivery.requires_age_check === true &&
+    delivery.age_verification_status === "VERIFIED_AT_HANDOFF" &&
+    delivery.age_verification_method === "ID_CHECK" &&
+    delivery.age_verified_at != null &&
+    delivery.assigned_driver_user_id != null &&
+    delivery.age_verified_by_driver_user_id ===
+      delivery.assigned_driver_user_id;
 
-  if (
-    ageVerificationRequired &&
-    !ageVerificationComplete
-  ) {
+  if (!ordinaryDelivery && !verifiedHandoff) {
     throw new Error(
       "ALO_NOW_AGE_VERIFICATION_REQUIRED"
     );

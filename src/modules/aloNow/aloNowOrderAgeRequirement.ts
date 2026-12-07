@@ -37,16 +37,18 @@ function readProductAgeRequirement(
 export function getAloNowOrderAgeRequirement(
   order: any
 ): AloNowOrderAgeRequirementResult {
-  const lineItems =
-    order
-      ?.lineItems
-      ?.edges
-      ?.map(
-        (edge: any) =>
-          edge?.node
-      )
-      ?.filter(Boolean) ??
-    [];
+  // ALO_V4644_INCOMPLETE_CLASSIFICATION_GUARD
+  const connection = order?.lineItems;
+  const edges = connection?.edges;
+
+  const lineItems = Array.isArray(edges)
+    ? edges.map((edge: any) => edge?.node)
+    : [];
+
+  const incomplete =
+    !Array.isArray(edges) ||
+    connection?.pageInfo?.hasNextPage !== false ||
+    lineItems.some((item: any) => !item);
 
   let ageRequirement:
     AloNowAgeRequirement = "NONE";
@@ -98,6 +100,7 @@ export function getAloNowOrderAgeRequirement(
     requiresAgeCheck:
       ageRequirement !== "NONE",
     classified:
+      !incomplete &&
       lineItems.length > 0 &&
       unclassifiedLineItems.length === 0,
     unclassifiedLineItems,

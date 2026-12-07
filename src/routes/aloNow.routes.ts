@@ -1,3 +1,12 @@
+
+import {
+  isNeutralAgePilotEvidenceV4631
+} from "../modules/aloNow/aloNowNeutralAgePilot.v4631.js";
+
+import {
+  getAloNowDelivery as getNeutralPilotDeliveryV4648
+} from "../database/aloNowDeliveries.js";
+
 import aloNowGpsRouter from "./aloNowGps.routes.js";
 import {
   db as paymentDbV4144
@@ -755,6 +764,136 @@ aloNowRouter.post(
 
 
 
+// ALO_V4631_NEUTRAL_AGE_PILOT
+// A single non-regulated synthetic Shopify TEST order. Default OFF.
+// No public product publishing, payment simulation or commercial authorization.
+async function readNeutralAgePilotV4631(orderId:string, staffUserId:string) {
+  const allowedOrder=process.env.ALO_NOW_AGE_PILOT_ORDER_ID;
+  const allowedProduct=process.env.ALO_NOW_AGE_PILOT_PRODUCT_ID;
+  if (
+    process.env.ALO_NOW_AGE_TEST_PILOT_ENABLED !== "true" ||
+    !/^gid:\/\/shopify\/Order\/[1-9][0-9]*$/.test(orderId) ||
+    allowedOrder !== orderId ||
+    !allowedProduct ||
+    !/^gid:\/\/shopify\/Product\/[1-9][0-9]*$/.test(allowedProduct)
+  ) throw new Error("AGE_PILOT_NOT_ENABLED");
+
+  const delivery=await getNeutralPilotDeliveryV4648(orderId);
+  const profile=await getAloDriverProfile(staffUserId);
+  if (
+    !delivery || String(delivery.assigned_driver_user_id)!==String(staffUserId) ||
+    profile?.approved!==true || profile.approved_for_age_restricted!==true ||
+    delivery.fulfillment_workspace!=="AARAU" ||
+    delivery.requires_age_check!==true || delivery.age_requirement!=="AGE_18" ||
+    !["READY_FOR_PICKUP","PICKED_UP","ON_THE_WAY","DELIVERED"].includes(delivery.delivery_status)
+  ) throw new Error("AGE_PILOT_DELIVERY_NOT_ELIGIBLE");
+
+  const shop=aloNowCheckoutEnvV3062.shopify.shop
+    .replace(/^https?:\/\//,"").replace(/\/$/,"");
+  const domain=shop.endsWith(".myshopify.com")?shop:shop+".myshopify.com";
+  if(!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(domain))
+    throw new Error("AGE_PILOT_SHOP_DOMAIN_INVALID");
+  const version=aloNowCheckoutEnvV3062.shopify.apiVersion;
+  if(!/^\d{4}-\d{2}$/.test(version)) throw new Error("AGE_PILOT_VERSION_INVALID");
+  const token=await getCheckoutShopifyTokenV3062();
+  const response=await fetch(`https://${domain}/admin/api/${version}/graphql.json`,{
+    method:"POST",
+    headers:{"Content-Type":"application/json","X-Shopify-Access-Token":token},
+    signal:AbortSignal.timeout(10000),
+    body:JSON.stringify({
+      query:`query AloAgePilot($id:ID!){
+        order(id:$id){
+          id test cancelledAt displayFinancialStatus
+          lineItems(first:50){
+            pageInfo{hasNextPage}
+            edges{node{id quantity variant{product{
+              id title ageRequirement:metafield(namespace:"alo",key:"age_requirement"){value}
+            }}}}
+          }
+        }
+      }`,
+      variables:{id:orderId}
+    })
+  });
+  if(!response.ok) throw new Error("AGE_PILOT_SHOPIFY_READ_FAILED");
+  const payload:unknown=await response.json();
+  if(!isNeutralAgePilotEvidenceV4631(payload,orderId,allowedProduct))
+    throw new Error("AGE_PILOT_SHOPIFY_EVIDENCE_INVALID");
+
+  return delivery;
+}
+
+aloNowRouter.get(
+  "/deliveries/:orderId/age-pilot",
+  requireStaffAuth,
+  async(req,res)=>{
+    res.setHeader("Cache-Control","no-store");
+    try{
+      const staff=getStaffUser(res);
+      const orderId=String(req.params.orderId??"");
+      const delivery=await readNeutralAgePilotV4631(orderId,staff.id);
+      return res.json({ok:true,orderId,deliveryId:String(delivery.id),
+        ageRequirement:"AGE_18",testOnly:true});
+    }catch{
+      return res.status(409).json({ok:false,error:"AGE_PILOT_NOT_ELIGIBLE"});
+    }
+  }
+);
+
+aloNowRouter.post(
+  "/deliveries/:orderId/age-pilot/verify",
+  requireStaffAuth,
+  async(req,res)=>{
+    res.setHeader("Cache-Control","no-store");
+    try{
+      const staff=getStaffUser(res);
+      const orderId=String(req.params.orderId??"");
+      const delivery=await readNeutralAgePilotV4631(orderId,staff.id);
+      if(delivery.delivery_status!=="ON_THE_WAY" || req.body?.method!=="ID_CHECK")
+        return res.status(409).json({ok:false,error:"AGE_PILOT_NOT_ON_THE_WAY"});
+      const result=await verifyAloNowAgeAtHandoff(orderId,staff.id,{
+        birthDate:typeof req.body?.birthDate==="string"?req.body.birthDate:"",
+        originalDocumentChecked:req.body?.originalDocumentChecked===true,
+        identityMatchesRecipient:req.body?.identityMatchesRecipient===true,
+        documentValid:req.body?.documentValid===true
+      });
+      if(!result.ok) return res.status(409).json({ok:false,error:result.reason});
+      return res.json({ok:true,delivery:result.delivery,alreadyVerified:result.alreadyVerified});
+    }catch{
+      return res.status(422).json({ok:false,error:"AGE_PILOT_VERIFICATION_REJECTED"});
+    }
+  }
+);
+
+aloNowRouter.post(
+  "/deliveries/:orderId/age-pilot/complete",
+  requireStaffAuth,
+  async(req,res)=>{
+    res.setHeader("Cache-Control","no-store");
+    try{
+      const staff=getStaffUser(res);
+      const orderId=String(req.params.orderId??"");
+      const delivery=await readNeutralAgePilotV4631(orderId,staff.id);
+      if (
+        !["ON_THE_WAY","DELIVERED"].includes(delivery.delivery_status) ||
+        delivery.age_verification_status!=="VERIFIED_AT_HANDOFF" ||
+        delivery.age_verification_method!=="ID_CHECK" ||
+        delivery.age_verified_at==null ||
+        String(delivery.age_verified_by_driver_user_id)!==String(staff.id)
+      ) return res.status(409).json({ok:false,error:"AGE_PILOT_VERIFICATION_REQUIRED"});
+      const result=await completeAloNowDeliveryForDriver(orderId,staff.id);
+      return res.json({
+        ok:true,delivery:result.delivery,alreadyDelivered:result.alreadyDelivered,
+        shopifyFulfillmentStatus:result.shopifyFulfillmentStatus,
+        workflow:{pack_status:result.workflow.pack_status}
+      });
+    }catch{
+      return res.status(409).json({ok:false,error:"AGE_PILOT_COMPLETION_NOT_CONFIRMED"});
+    }
+  }
+);
+
+
 aloNowRouter.post(
   "/deliveries/:orderId/verify-age",
   requireStaffAuth,
@@ -776,10 +915,40 @@ aloNowRouter.post(
         });
       }
 
+      const profile = await getAloDriverProfile(staffUser.id);
+
+      if (
+        profile?.approved !== true ||
+        profile.approved_for_age_restricted !== true
+      ) {
+        return res.status(403).json({
+          ok:false,
+          error:"AGE_DRIVER_NOT_APPROVED"
+        });
+      }
+
+      if (req.body?.method !== "ID_CHECK") {
+        return res.status(400).json({
+          ok:false,
+          error:"ALO_NOW_HANDOFF_ID_CHECK_ONLY"
+        });
+      }
+
       const result =
         await verifyAloNowAgeAtHandoff(
           orderId,
-          staffUser.id
+          staffUser.id,
+          {
+            birthDate:
+              typeof req.body?.birthDate === "string"
+                ? req.body.birthDate : "",
+            originalDocumentChecked:
+              req.body?.originalDocumentChecked === true,
+            identityMatchesRecipient:
+              req.body?.identityMatchesRecipient === true,
+            documentValid:
+              req.body?.documentValid === true
+          }
         );
 
       if (!result.ok) {
@@ -805,10 +974,17 @@ aloNowRouter.post(
           result.alreadyVerified,
       });
     } catch (error) {
-      console.error(
-        "ALO NOW AGE VERIFY ERROR",
-        error
-      );
+      if (
+        error instanceof Error &&
+        error.message === "AGE_EVIDENCE_REJECTED"
+      ) {
+        return res.status(422).json({
+          ok:false,
+          error:"AGE_EVIDENCE_REJECTED"
+        });
+      }
+
+      console.error("ALO NOW AGE VERIFY FAILED");
 
       return res.status(500).json({
         ok: false,
