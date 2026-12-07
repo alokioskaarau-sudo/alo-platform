@@ -348,6 +348,20 @@ export function evaluateAssignment(
 
   }
 
+  const primaryCollections = collections.filter(
+    c => MANAGED_COLLECTIONS.has(c)
+  );
+
+  if (
+    primaryCollections.length > 1 ||
+    (
+      primaryCollections.length === 1 &&
+      primaryCollections[0] !== classification.collection
+    )
+  ) {
+    return block("PRIMARY_COLLECTION_CONFLICT");
+  }
+
   // Initial release must not add or remove
   // collection memberships.
 

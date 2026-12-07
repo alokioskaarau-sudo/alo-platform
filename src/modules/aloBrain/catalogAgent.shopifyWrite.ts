@@ -23,7 +23,9 @@ async function request<T>(
 
   query: string,
 
-  variables: Record<string,unknown>
+  variables: Record<string,unknown>,
+
+  beforeRequest?: () => Promise<void>
 
 ): Promise<T> {
 
@@ -33,6 +35,10 @@ async function request<T>(
 
     throw Error("SHOPIFY_TOKEN_MISSING");
 
+  }
+
+  if (beforeRequest) {
+    await beforeRequest();
   }
 
   const response = await fetch(ENDPOINT,{
@@ -160,6 +166,14 @@ export async function createSubcategoryMetafield(
   `,{
 
     fields:[input]
+
+  },async()=>{
+
+    await assertLockHeld();
+
+    if (!executorEnabled()) {
+      throw Error("EXECUTOR_DISABLED_BEFORE_REQUEST");
+    }
 
   });
 

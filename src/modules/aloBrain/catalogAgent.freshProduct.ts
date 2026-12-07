@@ -2,13 +2,13 @@ import {
   getShopifyAccessToken
 } from "../../integrations/shopify/auth.js";
 
-import { db } from "../../database/db.js";
+import {
+  readCatalogCore
+} from "./catalogAgent.core.js";
 
 import type {
 
-  ShopifyRow,
-
-  CoreRow
+  ShopifyRow
 
 } from "./catalogAgent.adapter.js";
 
@@ -210,31 +210,7 @@ export async function revalidateAssignment(
 
   }
 
-  const core=await db.query<CoreRow>(`
-
-    SELECT
-
-      id::text AS id,
-
-      shopify_product_id,
-
-      age_requirement,
-
-      age_requirement_reviewed_at::text
-
-    FROM products
-
-    WHERE shopify_product_id=$1
-
-    OR shopify_product_id=$2
-
-  `,[
-
-    job.operation.id,
-
-    job.operation.id.split("/").pop()
-
-  ]);
+  const core = await readCatalogCore();
 
   const memory=await readCatalogMemory();
 
@@ -242,7 +218,7 @@ export async function revalidateAssignment(
 
     data.product,
 
-    core.rows,
+    core,
 
     memory
 
