@@ -1,4 +1,4 @@
-export const RUNTIME_VERSION = "V4734A";
+export const RUNTIME_VERSION = "V4734I";
 
 export type AgentMode = "SHADOW" | "APPLY";
 
@@ -23,7 +23,10 @@ export type AgentDependencies = {
 
   acquireLock: () => Promise<ReleaseLock | null>;
 
-  reconcile: (mode: AgentMode) => Promise<AgentResult>;
+  reconcile: (
+    mode: AgentMode,
+    assertHeld?: () => Promise<void>
+  ) => Promise<AgentResult>;
 
   log: (event: Record<string, unknown>) => void;
 
@@ -152,7 +155,10 @@ export function createCatalogRuntime(
 
       log("RUN_STARTED");
 
-      const result = await deps.reconcile(mode);
+      const result = await deps.reconcile(
+        mode,
+        release.assertHeld
+      );
 
       if (release.assertHeld) {
 

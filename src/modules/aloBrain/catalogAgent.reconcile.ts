@@ -35,8 +35,17 @@ import {
   maintainCatalogQueue
 } from "./catalogAgent.queue.js";
 
+import {
+  executorEnabled
+} from "./catalogAgent.executor.js";
+
+import {
+  runCatalogQueueOnce
+} from "./catalogAgent.queueRunner.js";
+
 export async function reconcileLiveCatalog(
-  mode: AgentMode
+  mode: AgentMode,
+  assertHeld?: () => Promise<void>
 ): Promise<AgentResult> {
 
   // No mutations are implemented in this release.
@@ -118,6 +127,15 @@ export async function reconcileLiveCatalog(
   // ALO_V4734E_QUEUE_MAINTENANCE
   // Optional database-only queue persistence.
   // No Shopify mutation capability.
+
+  if (
+    process.env.ALO_BRAIN_QUEUE_ENABLED === "1"
+  ) {
+    if (!assertHeld) {
+      throw Error("QUEUE_REQUIRES_RUNTIME_LOCK");
+    }
+    await assertHeld();
+  }
 
   const queue = await maintainCatalogQueue(
     assignments.operations
@@ -261,15 +279,48 @@ export async function reconcileLiveCatalog(
 
   }
 
+  let execution = {
+    enabled:false,
+    processed:0,
+    verified:0,
+    errors:0
+  };
+
+  if (executorEnabled()) {
+
+    if (!assertHeld) {
+      throw Error("EXECUTOR_REQUIRES_RUNTIME_LOCK");
+    }
+
+    await assertHeld();
+
+    execution=await runCatalogQueueOnce(
+      assertHeld
+    );
+
+  }
+
+  console.log(JSON.stringify({
+
+    component:"ALO_BRAIN_CATALOG",
+
+    event:"QUEUE_RUNNER_COMPLETED",
+
+    version:"V4734I",
+
+    ...execution
+
+  }));
+
   return {
 
-    scanned: shopify.length,
+    scanned:shopify.length,
 
-    planned: plan.operations.length,
+    planned:assignments.operations.length,
 
-    verified: 0,
+    verified:execution.verified,
 
-    errors: 0
+    errors:execution.errors
 
   };
 

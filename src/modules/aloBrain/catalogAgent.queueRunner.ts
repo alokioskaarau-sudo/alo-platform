@@ -1,3 +1,5 @@
+import { db } from "../../database/db.js";
+
 import {
 
   executorEnabled,
@@ -30,7 +32,9 @@ import {
 
 } from "./catalogAgent.shopifyWrite.js";
 
-export async function runCatalogQueueOnce(){
+export async function runCatalogQueueOnce(
+  existingAssertHeld?: () => Promise<void>
+){
 
   if(!executorEnabled()){
 
@@ -48,7 +52,12 @@ export async function runCatalogQueueOnce(){
 
   }
 
-  const lock=await acquireCatalogLock();
+  const lock = existingAssertHeld
+    ? Object.assign(
+        async () => {},
+        {assertHeld:existingAssertHeld}
+      )
+    : await acquireCatalogLock();
 
   if(!lock){
 
@@ -75,6 +84,26 @@ export async function runCatalogQueueOnce(){
   try{
 
     await lock.assertHeld();
+
+    const unresolved=await db.query(`
+      SELECT COUNT(*)::integer AS count
+      FROM alo_brain_catalog_queue
+      WHERE state IN (
+        'RECOVERY_REQUIRED',
+        'VALIDATING',
+        'APPLYING'
+      )
+    `);
+
+    if(unresolved.rows[0].count>0){
+      return {
+        enabled:true,
+        processed:0,
+        verified:0,
+        errors:0,
+        skipped:"UNRESOLVED_QUEUE_STATE"
+      };
+    }
 
     const jobs=await readPendingJobs();
 
