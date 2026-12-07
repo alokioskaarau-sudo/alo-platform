@@ -1386,6 +1386,62 @@ console.log(
         console.log(
           "Swiss Post: LIVE MODE"
         );
+
+        // ALO_V4732C_CATALOG_STARTUP
+        // Optional background service.
+        // Never block the HTTP server startup.
+
+        if (
+          process.env.ALO_BRAIN_CATALOG_ENABLED === "1"
+        ) {
+
+          void import(
+            "./modules/aloBrain/catalogAgent.service.js"
+          )
+            .then(module => {
+
+              module.startCatalogAgent();
+
+              console.log(JSON.stringify({
+
+                component: "ALO_BRAIN_CATALOG",
+
+                event: "SERVER_INTEGRATION_READY",
+
+                mode: "SHADOW"
+
+              }));
+
+            })
+            .catch((error: unknown) => {
+
+              console.error(JSON.stringify({
+
+                component: "ALO_BRAIN_CATALOG",
+
+                event: "STARTUP_FAILED",
+
+                error: error instanceof Error
+                  ? error.message
+                  : "UNKNOWN_ERROR"
+
+              }));
+
+            });
+
+        } else {
+
+          console.log(JSON.stringify({
+
+            component: "ALO_BRAIN_CATALOG",
+
+            event: "AGENT_DISABLED"
+
+          }));
+
+        }
+
+
       }
     );
   } catch (error) {
