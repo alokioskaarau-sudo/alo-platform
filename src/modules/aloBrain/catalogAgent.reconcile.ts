@@ -1,4 +1,8 @@
 import {
+  analyzeCatalogCoverage
+} from "./catalogAgent.coverage.js";
+
+import {
   buildCategoryPlan
 } from "./catalogAgent.manager.js";
 
@@ -67,6 +71,35 @@ export async function reconcileLiveCatalog(
   const shopify = await readShopifyCatalog();
 
   const core = await readCatalogCore();
+
+  // ALO_V4737C_COVERAGE
+  const coverage = analyzeCatalogCoverage(
+    shopify,
+    core
+  );
+
+  console.log(JSON.stringify({
+    component: "ALO_BRAIN_CATALOG",
+    event: "CATALOG_COVERAGE_ANALYZED",
+    version: coverage.version,
+    total: coverage.total,
+    accounted: coverage.accounted,
+    counts: coverage.counts,
+    issueCounts: coverage.issueCounts,
+    missingAssignments: coverage.missing.length,
+    shopifyWrites: 0
+  }));
+
+  for (const item of coverage.missing) {
+    console.log(JSON.stringify({
+      component: "ALO_BRAIN_CATALOG",
+      event: "COVERAGE_ASSIGNMENT_REQUIRED",
+      version: coverage.version,
+      ...item
+    }));
+  }
+
+
 
   // ALO_V4733D_MEMORY_INTEGRATION
 
