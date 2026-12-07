@@ -1,4 +1,8 @@
 import {
+  analyzeCategoryQuality
+} from "./catalogAgent.categoryQuality.js";
+
+import {
   analyzeProductInventory,
   type InventorySourceRow
 } from "./catalogAgent.inventory.js";
@@ -210,6 +214,24 @@ export function buildProductIntelligence(
 
     };
 
+    const categoryQuality =
+      analyzeCategoryQuality({
+
+        target:row.target,
+
+        subcategory:row.subcategory,
+
+        collections:
+          product.collections.nodes.map(
+            c=>c.handle
+          ),
+
+        collectionsComplete:
+          product.collections.pageInfo
+            .hasNextPage===false
+
+      });
+
     return {
       id: row.id,
 
@@ -263,7 +285,12 @@ export function buildProductIntelligence(
         recordedStock:locationEvidence
       },
 
-      issues:row.issues,
+      categoryQuality,
+
+      issues:Array.from(new Set([
+        ...row.issues,
+        ...categoryQuality.issues
+      ])),
 
       automaticWriteAllowed:false
     };
@@ -286,7 +313,44 @@ export function buildProductIntelligence(
 
     counts:coverage.counts,
 
-    issueCounts:coverage.issueCounts,
+    issueCounts:rows.reduce(
+      (counts,row)=>{
+
+        for(const issue of row.issues){
+
+          counts[issue]=
+            (counts[issue]??0)+1;
+
+        }
+
+        return counts;
+
+      },
+      {} as Record<string,number>
+    ),
+
+    categoryQualitySummary:{
+
+      productsWithStructuralReview:
+        rows.filter(
+          r=>r.categoryQuality
+            .structuralReviewRequired
+        ).length,
+
+      productsWithoutSubcategory:
+        rows.filter(
+          r=>!r.subcategory?.trim()
+        ).length,
+
+      multiplePrimaryCollections:
+        rows.filter(
+          r=>r.categoryQuality
+            .primaryMemberships.length>1
+        ).length,
+
+      automaticWritesAllowed:0
+
+    },
 
     ageCounts,
 
