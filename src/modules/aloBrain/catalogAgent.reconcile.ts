@@ -31,6 +31,10 @@ import {
   buildAssignmentPlan
 } from "./catalogAgent.assignment.js";
 
+import {
+  maintainCatalogQueue
+} from "./catalogAgent.queue.js";
+
 export async function reconcileLiveCatalog(
   mode: AgentMode
 ): Promise<AgentResult> {
@@ -110,6 +114,28 @@ export async function reconcileLiveCatalog(
   }
 
 
+
+  // ALO_V4734E_QUEUE_MAINTENANCE
+  // Optional database-only queue persistence.
+  // No Shopify mutation capability.
+
+  const queue = await maintainCatalogQueue(
+    assignments.operations
+  );
+
+  console.log(JSON.stringify({
+
+    component: "ALO_BRAIN_CATALOG",
+
+    event: "QUEUE_MAINTENANCE_COMPLETED",
+
+    version: "V4734E",
+
+    mode,
+
+    ...queue
+
+  }));
 
   const memoryReport = analyzeCatalogMemory(
     shopify,
