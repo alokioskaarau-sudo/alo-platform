@@ -1,5 +1,6 @@
 import {
   canConfirmProductAgeReview,
+  decideProductAgeUpdate,
   requiresProductAgeReviewAuthorization
 } from "../modules/productOps/productAgeAuthorization.v4745.js";
 
@@ -1595,45 +1596,45 @@ router.put(
           "ALO STAFF"
         );
 
-      // ALO_V4745C_AGE_REVIEW_AUTHORIZATION
-      const ageRequirementReviewed =
-        req.body?.ageRequirementReviewed === true;
-
-      if (
-        requiresProductAgeReviewAuthorization(
-          ageRequirementReviewed
-        ) &&
-        !canConfirmProductAgeReview(
-          getStaffUser(res)
-        )
-      ) {
-        res.status(403).json({
-          ok: false,
-          code: "PRODUCT_AGE_REVIEW_FORBIDDEN",
-          error:
-            "Altersklassifizierungen dürfen nur durch autorisierte Administratoren bestätigt werden."
-        });
-        return;
-      }
+      // ALO_V4745D_AGE_UPDATE_COMPATIBILITY
 
       const ageRequirement =
         req.body?.ageRequirement;
 
-      if (
-        ageRequirementReviewed &&
-        ageRequirement !== "NONE" &&
-        ageRequirement !== "AGE_16" &&
-        ageRequirement !== "AGE_18"
-      ) {
-        res.status(400).json({
+      const ageDecisionV4745 =
+        decideProductAgeUpdate({
+          actor: getStaffUser(res),
+          requestedReview:
+            req.body?.ageRequirementReviewed,
+          requestedAge: ageRequirement,
+          existingAge:
+            existing.age_requirement,
+          existingReviewedAt:
+            existing.age_requirement_reviewed_at
+        });
+
+      if (ageDecisionV4745 === "FORBIDDEN") {
+        res.status(403).json({
           ok: false,
-          code:
-            "PRODUCT_AGE_REQUIREMENT_REQUIRED_FOR_REVIEW",
+          code: "PRODUCT_AGE_REVIEW_FORBIDDEN",
           error:
-            "Für die Altersprüfung muss NONE, AGE_16 oder AGE_18 gewählt werden.",
+            "Eine neue Altersbestätigung erfordert einen Administrator."
         });
         return;
       }
+
+      if (ageDecisionV4745 === "INVALID") {
+        res.status(400).json({
+          ok: false,
+          code: "PRODUCT_AGE_REQUIREMENT_REQUIRED_FOR_REVIEW",
+          error:
+            "Ungültige Altersklassifizierung."
+        });
+        return;
+      }
+
+      const ageRequirementReviewed =
+        ageDecisionV4745 === "CONFIRM";
 
       const result =
         await db.query(
