@@ -79,7 +79,7 @@ export function queueRowToJob(
     coreId: row.core_product_id,
 
     expectedUpdatedAt:
-      row.expected_product_updated_at,
+      new Date(row.expected_product_updated_at).toISOString(),
 
     expectedSubcategory: null,
 
@@ -151,7 +151,7 @@ Promise<OwnedJob[]> {
         expected_product_updated_at
           AT TIME ZONE 'UTC',
 
-        'YYYY-MM-DD"T"HH24:MI:SS"Z"'
+        'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
 
       ) AS expected_product_updated_at,
 

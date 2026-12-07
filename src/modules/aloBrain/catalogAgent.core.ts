@@ -17,7 +17,7 @@ Promise<CoreRow[]> {
 
       age_requirement,
 
-      age_requirement_reviewed_at
+      age_requirement_reviewed_at::text AS age_requirement_reviewed_at
 
     FROM products
 

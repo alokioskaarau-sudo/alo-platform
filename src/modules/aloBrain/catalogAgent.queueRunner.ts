@@ -134,8 +134,8 @@ export async function runCatalogQueueOnce(){
 
               || current.reason!==job.operation.reason
 
-              || current.expectedUpdatedAt!==
-                job.operation.expectedUpdatedAt
+              || Date.parse(current.expectedUpdatedAt) !==
+                Date.parse(job.operation.expectedUpdatedAt)
 
             ){
 

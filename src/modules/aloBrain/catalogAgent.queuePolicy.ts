@@ -72,7 +72,7 @@ export function operationKey(
 
     op.coreId,
 
-    op.expectedUpdatedAt,
+    new Date(op.expectedUpdatedAt).toISOString(),
 
     op.collection,
 

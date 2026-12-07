@@ -375,7 +375,7 @@ export function evaluateAssignment(
 
       coreId: linked.id,
 
-      expectedUpdatedAt: p.updatedAt,
+      expectedUpdatedAt: new Date(p.updatedAt).toISOString(),
 
       expectedSubcategory: null,
 
