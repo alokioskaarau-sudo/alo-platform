@@ -1,3 +1,7 @@
+import {
+  resolveProductAgeEvidence
+} from "../modules/productOps/productAgeEvidence.v4745.js";
+
 
 import {
   readProductIntelligence,
@@ -634,10 +638,11 @@ function toApiProduct(
       row.source_type ?? null,
     reviewStatus:
       row.review_status ?? null,
-    ageRequirement:
-      row.age_requirement ?? "NONE",
-    ageRequirementReviewedAt:
-      row.age_requirement_reviewed_at ?? null,
+    // ALO_V4745B_AUTHORITATIVE_AGE_EVIDENCE
+    ...resolveProductAgeEvidence(
+      row.age_requirement,
+      row.age_requirement_reviewed_at
+    ),
     shopifyStatus:
       row.shopify_status ??
       "NOT_SYNCED",
