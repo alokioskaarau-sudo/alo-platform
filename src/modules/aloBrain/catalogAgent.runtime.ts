@@ -1,34 +1,45 @@
-export const RUNTIME_VERSION = "V4732A";
+export const RUNTIME_VERSION = "V4734A";
 
 export type AgentMode = "SHADOW" | "APPLY";
 
 export type AgentResult = {
+
   scanned: number;
   planned: number;
   verified: number;
   errors: number;
+
 };
 
+type ReleaseLock =
+
+  (() => Promise<void>) & {
+
+    assertHeld?: () => Promise<void>;
+
+  };
+
 export type AgentDependencies = {
-  acquireLock: () => Promise<
-    (() => Promise<void>) | null
-  >;
 
-  reconcile: (
-    mode: AgentMode
-  ) => Promise<AgentResult>;
+  acquireLock: () => Promise<ReleaseLock | null>;
 
-  log: (
-    event: Record<string, unknown>
-  ) => void;
+  reconcile: (mode: AgentMode) => Promise<AgentResult>;
+
+  log: (event: Record<string, unknown>) => void;
+
 };
 
 export function createCatalogRuntime(
+
   deps: AgentDependencies,
+
   options: {
+
     mode?: AgentMode;
     intervalMs?: number;
+
   } = {}
+
 ) {
 
   const mode = options.mode ?? "SHADOW";
@@ -40,6 +51,8 @@ export function createCatalogRuntime(
 
   let running = false;
   let stopped = true;
+  let generation = 0;
+
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   let completedRuns = 0;
@@ -52,24 +65,34 @@ export function createCatalogRuntime(
   let lastResult: AgentResult | null = null;
 
   function log(
+
     event: string,
+
     data: Record<string, unknown> = {}
+
   ) {
 
     try {
 
       deps.log({
+
         component: "ALO_BRAIN_CATALOG",
+
         version: RUNTIME_VERSION,
+
         mode,
+
         event,
+
         timestamp: new Date().toISOString(),
+
         ...data
+
       });
 
     } catch {
 
-      // Logging failures must not lock the agent.
+      // Logging must never block the runtime.
 
     }
 
@@ -82,7 +105,9 @@ export function createCatalogRuntime(
       skippedRuns++;
 
       log("RUN_SKIPPED", {
+
         reason: "LOCAL_RUN_ACTIVE"
+
       });
 
       return null;
@@ -91,9 +116,15 @@ export function createCatalogRuntime(
 
     running = true;
 
-    let release: (() => Promise<void>) | null = null;
+    let release: ReleaseLock | null = null;
 
     try {
+
+      if (mode !== "SHADOW") {
+
+        throw Error("CATALOG_APPLY_NOT_ENABLED");
+
+      }
 
       release = await deps.acquireLock();
 
@@ -102,10 +133,18 @@ export function createCatalogRuntime(
         skippedRuns++;
 
         log("RUN_SKIPPED", {
+
           reason: "DISTRIBUTED_LOCK_ACTIVE"
+
         });
 
         return null;
+
+      }
+
+      if (release.assertHeld) {
+
+        await release.assertHeld();
 
       }
 
@@ -114,6 +153,21 @@ export function createCatalogRuntime(
       log("RUN_STARTED");
 
       const result = await deps.reconcile(mode);
+
+      if (release.assertHeld) {
+
+        await release.assertHeld();
+
+      }
+
+      // A run is not successful until the lock
+      // has also been released successfully.
+
+      const unlock = release;
+
+      release = null;
+
+      await unlock();
 
       lastResult = result;
 
@@ -142,11 +196,15 @@ export function createCatalogRuntime(
       failedRuns++;
 
       lastError = error instanceof Error
+
         ? error.message
+
         : "UNKNOWN_ERROR";
 
       log("RUN_FAILED", {
+
         error: lastError
+
       });
 
       return null;
@@ -177,17 +235,25 @@ export function createCatalogRuntime(
 
   }
 
-  function schedule(delay: number) {
+  function schedule(delay: number, epoch: number) {
 
-    if (stopped) return;
+    if (stopped || epoch !== generation) return;
+
+    if (timer) clearTimeout(timer);
 
     timer = setTimeout(async () => {
 
       timer = null;
 
+      if (stopped || epoch !== generation) return;
+
       await runOnce();
 
-      schedule(intervalMs);
+      if (!stopped && epoch === generation) {
+
+        schedule(intervalMs, epoch);
+
+      }
 
     }, delay);
 
@@ -199,17 +265,23 @@ export function createCatalogRuntime(
 
     stopped = false;
 
+    generation++;
+
     log("SCHEDULER_STARTED", {
+
       intervalMs
+
     });
 
-    schedule(0);
+    schedule(0, generation);
 
   }
 
   function stop() {
 
     stopped = true;
+
+    generation++;
 
     if (timer) {
 
@@ -256,10 +328,12 @@ export function createCatalogRuntime(
   }
 
   return {
+
     start,
     stop,
     runOnce,
     status
+
   };
 
 }
