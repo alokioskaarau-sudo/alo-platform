@@ -1,4 +1,12 @@
 import {
+  buildProductIntelligence
+} from "./catalogAgent.productIntelligenceCore.js";
+
+import {
+  summarizeCatalogQualityV4753
+} from "./catalogAgent.qualitySummary.v4753.js";
+
+import {
   buildCollectionIntelligencePlan
 } from "./catalogAgent.collectionPlan.js";
 
@@ -289,6 +297,22 @@ export async function reconcileLiveCatalog(
     shopify,
     core
   );
+
+
+  // ALO_V4753_QUALITY_SUMMARY
+  const qualitySnapshotV4753=
+    buildProductIntelligence(shopify,core);
+
+  const qualitySummaryV4753=
+    summarizeCatalogQualityV4753(
+      qualitySnapshotV4753.rows
+    );
+
+  console.log(JSON.stringify({
+    component:"ALO_BRAIN_CATALOG",
+    event:"CATALOG_QUALITY_SUMMARY",
+    ...qualitySummaryV4753
+  }));
 
   const plan = buildCategoryPlan(
     shopify,
