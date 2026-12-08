@@ -1,3 +1,7 @@
+import {
+  readAloNowPaymentEvidenceV4815
+} from "../modules/aloNow/aloNowPaymentEvidence.v4815.js";
+
 
 import {
   isNeutralAgePilotEvidenceV4631
@@ -698,78 +702,18 @@ aloNowRouter.get(
         });
       }
 
-      const payment=await paymentDbV4144.query(`
-        SELECT
-          p.phase,
-          p.payment_method,
-          r.archived_at
-        FROM public.alo_now_payment_states p
-        JOIN public.alo_now_order_requests r
-          ON r.id=p.request_id
-        WHERE p.shopify_order_id IN ($1,$2)
-      `,[numeric,gid]);
+      // ALO_V4815_SHARED_PAYMENT_EVIDENCE
+      const evidence=
+        await readAloNowPaymentEvidenceV4815(gid);
 
-      const order=await getPaymentOrderV4144(gid);
-
-      if(!order || String(order.id)!==gid){
+      if(!evidence.found){
         return res.status(404).json({
           ok:false,
           error:"SHOPIFY_ORDER_NOT_FOUND"
         });
       }
 
-      // Read the authoritative Shopify financial state.
-      // Never enable cash collection or mutate payments.
-
-      const financial=order as {
-        id?:string;
-        cancelledAt?:string|null;
-        displayFinancialStatus?:string;
-        totalOutstandingSet?:{
-          shopMoney?:{
-            amount?:string;
-            currencyCode?:string;
-          }
-        };
-        totalRefundedSet?:{
-          shopMoney?:{
-            amount?:string;
-            currencyCode?:string;
-          }
-        };
-      };
-
-      const outstanding=
-        financial.totalOutstandingSet?.shopMoney;
-
-      const refunded=
-        financial.totalRefundedSet?.shopMoney;
-
-      const zeroCHF=(value:unknown)=>{
-        if(!value || typeof value!=="object")
-          return false;
-
-        const v=value as {
-          amount?:string;
-          currencyCode?:string;
-        };
-
-        return v.currencyCode==="CHF" &&
-          typeof v.amount==="string" &&
-          /^0(?:\.0{1,2})?$/.test(v.amount);
-      };
-
-      const state=payment.rows[0];
-
-      const verified=
-        payment.rowCount===1 &&
-        state?.phase==="PAYMENT_CONFIRMED" &&
-        state?.payment_method==="ONLINE" &&
-        state?.archived_at===null &&
-        financial.cancelledAt===null &&
-        financial.displayFinancialStatus==="PAID" &&
-        zeroCHF(outstanding) &&
-        zeroCHF(refunded);
+      const verified=evidence.verified;
 
       return res.json({
         ok:true,
@@ -779,7 +723,7 @@ aloNowRouter.get(
         currency:"CHF",
         dueRappen:0,
         shopifyFinancialStatus:
-          financial.displayFinancialStatus??"UNKNOWN",
+          evidence.shopifyFinancialStatus,
 
         paymentMethod:"UNVERIFIED",
 
@@ -1705,6 +1649,147 @@ aloNowRouter.post(
     }
   }
 );
+
+
+// ALO_NOW_V4816_OVERVIEW_ROUTE
+
+aloNowRouter.get(
+  "/operational-overview",
+  requireStaffAuth,
+  async (req,res)=>{
+    res.setHeader("Cache-Control","no-store");
+
+    try{
+      const staff=getStaffUser(res);
+
+      const role=String(
+        staff.role??""
+      ).toUpperCase();
+
+      const allowedWorkspaces=(
+        staff.allowedWorkspaces??[]
+      ).filter(
+        (w:string)=>w==="AARAU"||w==="OLTEN"
+      );
+
+      const {
+        readOperationalOverviewV4816
+      }=await import(
+        "../modules/aloNow/aloNowOperationalOverview.v4816.js"
+      );
+
+      const requestedMode=
+        String(req.query.mode??"ACTIVE");
+
+      if(
+        requestedMode!=="ACTIVE" &&
+        requestedMode!=="HISTORY"
+      ){
+        return res.status(400).json({
+          ok:false,
+          error:"INVALID_OVERVIEW_MODE"
+        });
+      }
+
+      // ALO_V4825_DRIVER_AUTH
+
+      const {db}=await import("../database/db.js");
+
+      const driverProfile=await db.query<{
+        approved:boolean;
+        home_workspace:string;
+        shared_status_allowed:boolean;
+      }>(`
+        SELECT
+          approved,
+          home_workspace,
+          (
+            approved=TRUE
+            AND availability_status IN (
+              'ONLINE','BUSY'
+            )
+            AND last_seen_at>
+              NOW()-INTERVAL '3 minutes'
+          ) AS shared_status_allowed
+        FROM public.alo_driver_profiles
+        WHERE staff_user_id=$1
+      `,[staff.id]);
+
+      const profile=driverProfile.rows.length===1
+        ?driverProfile.rows[0]
+        :null;
+
+      const approvedDriver=
+        profile?.approved===true;
+
+      const privileged=
+        role==="ADMIN" || role==="MANAGER";
+
+      if(!privileged && !approvedDriver){
+        return res.status(403).json({
+          ok:false,
+          error:"ALO_NOW_DRIVER_NOT_APPROVED"
+        });
+      }
+
+      // Intersection of staff access and driver site.
+      // ONLINE profiles retain their permitted sites.
+
+      const driverWorkspaces=
+        approvedDriver
+          ?allowedWorkspaces.filter(w=>
+            profile?.home_workspace==="ONLINE" ||
+            profile?.home_workspace===w
+          )
+          :[];
+
+      const sharedDriverStatus=
+        !privileged &&
+        approvedDriver &&
+        profile?.shared_status_allowed===true &&
+        driverWorkspaces.length>0 &&
+        requestedMode==="ACTIVE";
+
+      const orders=
+        await readOperationalOverviewV4816({
+          id:String(staff.id),
+          role,
+          allowedWorkspaces:privileged
+            ?allowedWorkspaces
+            :driverWorkspaces,
+
+          mode:requestedMode,
+
+          sharedDriverStatus,
+
+          packingWorkspaces:driverWorkspaces
+        });
+
+      return res.json({
+        ok:true,
+        version:"V4816",
+        generatedAt:new Date().toISOString(),
+        orders,
+        count:orders.length
+      });
+
+    }catch(error){
+
+      console.error(
+        "ALO_NOW_OPERATIONAL_OVERVIEW_FAILED",
+        error instanceof Error
+          ?error.name
+          :"UNKNOWN"
+      );
+
+      return res.status(503).json({
+        ok:false,
+        error:"OPERATIONAL_OVERVIEW_UNAVAILABLE"
+      });
+    }
+  }
+);
+
 
 export default aloNowRouter;
 
@@ -4802,10 +4887,88 @@ aloNowRouter.get(
         combinedV3980.set(row.id, row);
       }
 
+      // ALO_V4820_OFFER_METRICS
+      const {quoteDriverCommissionV1861}=
+        await import(
+          "../modules/aloNow/aloNowDriverTariff.v1861.js"
+        );
+
+      const toRappenV4820=(value:unknown):number|null=>{
+        if(value===null||value===undefined)
+          return null;
+
+        const raw=String(value).trim();
+
+        if(!/^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$/.test(raw))
+          return null;
+
+        const n=Math.round(Number(raw)*100);
+
+        return Number.isSafeInteger(n)&&n>=0
+          ?n:null;
+      };
+
+      const offersV4820=
+        Array.from(combinedV3980.values())
+          .map(row=>{
+
+            const rawKm=row.road_distance_km;
+
+            const km=rawKm===null||
+              rawKm===undefined||
+              String(rawKm).trim()===""
+                ?null:Number(rawKm);
+
+            let estimatedCommissionRappen:number|null=null;
+            let quotedTotalRappen:number|null=null;
+
+            if(row.quote_status==="STANDARD"){
+
+              const subtotal=
+                toRappenV4820(row.verified_subtotal_chf);
+
+              const fee=
+                toRappenV4820(row.quoted_delivery_fee_chf);
+
+              if(
+                subtotal!==null &&
+                fee!==null &&
+                Number.isSafeInteger(subtotal+fee)
+              ){
+                quotedTotalRappen=subtotal+fee;
+              }
+
+              if(
+                km!==null &&
+                Number.isFinite(km) &&
+                km>0 &&
+                Number.isSafeInteger(Math.round(km*1000))
+              ){
+                try{
+                  estimatedCommissionRappen=
+                    quoteDriverCommissionV1861(
+                      Math.round(km*1000)
+                    ).quotedCommissionRappen;
+                }catch{
+                  estimatedCommissionRappen=null;
+                }
+              }
+            }
+
+            return {
+              ...row,
+              quoted_total_rappen_v4820:
+                quotedTotalRappen,
+
+              estimated_commission_rappen_v4820:
+                estimatedCommissionRappen
+            };
+          });
+
       return res.json({
-        ok: true,
-        offers: Array.from(combinedV3980.values()),
-        checkoutAllowed: false
+        ok:true,
+        offers:offersV4820,
+        checkoutAllowed:false
       });
     } catch (error) {
       console.error("V3557 DRIVER LIST FAILED");
