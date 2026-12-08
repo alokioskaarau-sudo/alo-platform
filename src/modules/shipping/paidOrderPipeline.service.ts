@@ -1,3 +1,7 @@
+import {
+  classifyTipOrderV4836
+} from "../aloNow/aloNowTipIdentity.v4836.js";
+
 import {matchAloNowPaidOrderV3699} from "../aloNow/aloNowPaymentMatcher.v3699.js";
 import {
   getShopifyOrderById,
@@ -94,6 +98,22 @@ export async function processPaidShopifyOrder(
 
   // ----------------------------------------------------------
   // ALO_NOW_V3987_VERIFIED_PAYMENT_BRIDGE
+  // ALO_NOW_V4836D_TIP_ISOLATION
+  // Defense in depth for direct pipeline execution.
+
+  const tipIdentityV4836 =
+    classifyTipOrderV4836(
+      order.noteAttributes
+    );
+
+  if(tipIdentityV4836.kind!=="NORMAL"){
+
+    throw new Error(
+      "ALO_NOW_TIP_PAYMENT_REVIEW_REQUIRED"
+    );
+
+  }
+
   const aloNowPaymentMatchV3988 =
     await matchAloNowPaidOrderV3699(order);
 

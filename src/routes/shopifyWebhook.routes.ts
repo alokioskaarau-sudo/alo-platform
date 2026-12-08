@@ -1,3 +1,7 @@
+import {
+  classifyTipOrderV4836
+} from "../modules/aloNow/aloNowTipIdentity.v4836.js";
+
 import { Router } from "express";
 
 import {
@@ -338,6 +342,71 @@ router.post(
       // shopify_order_id ist in order_alerts UNIQUE.
       // Dadurch entsteht pro Bestellung maximal ein Alert.
       // ------------------------------------------------------
+
+      // ALO_NOW_V4836D_TIP_ISOLATION
+      const tipIdentityV4836 =
+        classifyTipOrderV4836(
+          payload?.note_attributes
+        );
+
+      if(tipIdentityV4836.kind!=="NORMAL"){
+
+        // ALO_NOW_V4836F_TIP_RECONCILIATION
+        // No normal order alert or fulfillment.
+
+        try{
+
+          if(
+            tipIdentityV4836.kind!=="TIP" ||
+            !tipIdentityV4836.reference ||
+            process.env.ALO_NOW_TIP_RECONCILIATION_READY
+              !=="true"
+          ){
+            throw new Error("TIP_REVIEW_REQUIRED");
+          }
+
+          const {
+            reconcileTipPaymentV4836
+          }=await import(
+            "../modules/aloNow/aloNowTipReconciliation.v4836.js"
+          );
+
+          const gid=orderId.startsWith(
+            "gid://shopify/Order/"
+          )
+            ?orderId
+            :"gid://shopify/Order/"+orderId;
+
+          await reconcileTipPaymentV4836(
+            tipIdentityV4836.reference,
+            gid
+          );
+
+          await markWebhookCompleted(
+            stored.event.id
+          );
+
+          return res.status(200).json({
+            ok:true,
+            received:true,
+            tipProcessed:true
+          });
+
+        }catch{
+
+          await markWebhookFailed(
+            stored.event.id,
+            "ALO_NOW_TIP_PAYMENT_REVIEW_REQUIRED"
+          );
+
+          return res.status(503).json({
+            ok:false,
+            received:true,
+            persisted:true,
+            error:"TIP_PAYMENT_REVIEW_REQUIRED"
+          });
+        }
+      }
 
       const alertItems =
         Array.isArray(

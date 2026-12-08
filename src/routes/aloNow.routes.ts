@@ -3791,6 +3791,597 @@ aloNowRouter.post(
   }
 );
 
+
+
+
+
+// ALO_NOW_V4836C_CUSTOMER_TIP_STATUS
+// Payment activation remains disabled until
+// provider reconciliation is implemented.
+
+aloNowRouter.post(
+  "/order-requests/:id/tip-status",
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    if(process.env.ALO_NOW_REQUESTS_ENABLED!=="true"){
+      return res.status(503).json({ok:false});
+    }
+
+    const id=String(req.params.id??"");
+    const token=req.body?.statusToken;
+
+    if(
+      !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ||
+      typeof token!=="string" ||
+      !/^[A-Za-z0-9_-]{43}$/.test(token)
+    ){
+      return res.status(400).json({
+        ok:false,error:"INVALID_TIP_REQUEST"
+      });
+    }
+
+    try{
+
+      const {createHash}=await import("node:crypto");
+      const {db}=await import("../database/db.js");
+
+      const digest=createHash("sha256")
+        .update(token)
+        .digest("hex");
+
+      const result=await db.query(`
+        SELECT
+          d.id AS delivery_id,
+          t.amount_rappen,
+          t.refunded_rappen,
+          t.payment_status,
+          t.paid_at,
+          t.capture_reference,
+          t.checkout_url,
+          t.draft_order_id,
+          d.delivered_at
+        FROM alo_now_order_requests r
+        JOIN alo_now_payment_states p
+          ON p.request_id=r.id
+        JOIN alo_now_deliveries d
+          ON d.shopify_order_id=p.shopify_order_id
+        JOIN order_fulfillment_workflow w
+          ON w.shopify_order_id=d.shopify_order_id
+        LEFT JOIN alo_now_tip_payments_v4836 t
+          ON t.request_id=r.id
+          AND t.delivery_id=d.id
+          AND t.original_order_id=d.shopify_order_id
+          AND t.driver_user_id=d.assigned_driver_user_id
+          AND t.workspace=d.fulfillment_workspace
+        WHERE r.id=$1::uuid
+          AND r.customer_status_token_hash=$2
+          AND r.workspace=d.fulfillment_workspace
+          AND r.workspace IN ('AARAU','OLTEN')
+          AND p.phase='PAYMENT_CONFIRMED'
+          AND p.payment_method='ONLINE'
+          AND d.delivery_status='DELIVERED'
+          AND d.delivered_at IS NOT NULL
+          AND d.cancelled_at IS NULL
+          AND d.assigned_driver_user_id IS NOT NULL
+          AND w.pack_status='COMPLETED'
+          AND (
+            d.delivered_at>NOW()-INTERVAL '7 days'
+            OR t.request_id IS NOT NULL
+          )
+          AND (
+            r.archived_at IS NULL
+            OR r.archive_reason='ADMIN_CLOSED'
+          )
+          AND (
+            SELECT COUNT(*)
+            FROM alo_now_payment_states ps
+            WHERE ps.request_id=r.id
+          )=1
+        LIMIT 2
+      `,[id,digest]);
+
+      if(result.rows.length!==1){
+        return res.status(404).json({
+          ok:false,error:"TIP_NOT_ELIGIBLE"
+        });
+      }
+
+      const row=result.rows[0];
+
+      // ALO_NOW_V4836G2_CUSTOMER_CHECKOUT
+
+      const enabled=
+        process.env.ALO_NOW_TIP_CHECKOUT_ENABLED==="true" &&
+        process.env.ALO_NOW_TIP_RECONCILIATION_READY==="true" &&
+        ["true","false"].includes(
+          process.env.ALO_NOW_TIP_TAXABLE??""
+        );
+
+      const deliveredTime=
+        new Date(row.delivered_at).getTime();
+
+      const age=Date.now()-deliveredTime;
+
+      const withinWindow=
+        Number.isFinite(deliveredTime) &&
+        age>=0 &&
+        age<7*24*60*60*1000;
+
+      if(row.payment_status==null){
+
+        return res.json({
+          ok:true,
+          currency:"CHF",
+          paymentStatus:"NOT_CREATED",
+          checkoutAvailable:enabled && withinWindow,
+          amountRappen:null
+        });
+
+      }
+
+      let paymentStatus=String(row.payment_status);
+
+      if(paymentStatus==="RESERVED"){
+        paymentStatus="CREATING";
+      }
+
+      let checkoutUrl:string|null=null;
+
+      if(paymentStatus==="CREATE_UNCERTAIN"){
+        paymentStatus="PAYMENT_REVIEW";
+      }
+
+      if(paymentStatus==="CHECKOUT_READY"){
+
+        const {env}=await import(
+          "../config/env.js"
+        );
+
+        const {
+          safeTipUrlV4836
+        }=await import(
+          "../modules/aloNow/aloNowTipCheckout.v4836.js"
+        );
+
+        let shop=env.shopify.shop.trim();
+
+        if(shop.startsWith("https://")){
+          shop=shop.slice(8);
+        }
+
+        if(shop.startsWith("http://")){
+          shop=shop.slice(7);
+        }
+
+        while(shop.endsWith("/")){
+          shop=shop.slice(0,-1);
+        }
+
+        const domain=shop.endsWith(".myshopify.com")
+          ?shop
+          :shop+".myshopify.com";
+
+        const draftId=
+          String(row.draft_order_id??"");
+
+        const prefix="gid://shopify/DraftOrder/";
+
+        const numericId=draftId.startsWith(prefix)
+          ?draftId.slice(prefix.length)
+          :"";
+
+        const validDraft=
+          /^[1-9][0-9]*$/.test(numericId);
+
+        if(enabled && withinWindow && validDraft){
+
+          checkoutUrl=safeTipUrlV4836(
+            row.checkout_url,
+            domain
+          );
+        }
+
+        paymentStatus=checkoutUrl
+          ?"AWAITING_PAYMENT"
+          :"PAYMENT_REVIEW";
+      }
+
+      if(
+        ["PAID","PARTIALLY_REFUNDED","REFUNDED"]
+          .includes(paymentStatus) &&
+        (!row.paid_at || !row.capture_reference)
+      ){
+        paymentStatus="PAYMENT_REVIEW";
+      }
+
+      return res.json({
+        ok:true,
+        currency:"CHF",
+        checkoutAvailable:false,
+        paymentStatus,
+        ...(checkoutUrl?{checkoutUrl}:{}),
+        amountRappen:Number(row.amount_rappen),
+        refundedRappen:Number(row.refunded_rappen??0)
+      });
+
+    }catch{
+
+      return res.status(503).json({
+        ok:false,error:"TIP_STATUS_UNAVAILABLE"
+      });
+
+    }
+  }
+);
+
+// Checkout protected by independent release switches.
+aloNowRouter.post(
+  "/order-requests/:id/tip-checkout",
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    if(
+      process.env.ALO_NOW_REQUESTS_ENABLED!=="true" ||
+      process.env.ALO_NOW_TIP_CHECKOUT_ENABLED!=="true" ||
+      process.env.ALO_NOW_TIP_RECONCILIATION_READY!=="true" ||
+      !["true","false"].includes(
+        process.env.ALO_NOW_TIP_TAXABLE??""
+      )
+    ){
+      return res.status(503).json({
+        ok:false,
+        checkoutAvailable:false,
+        error:"TIP_CHECKOUT_NOT_ENABLED"
+      });
+    }
+
+    const id=String(req.params.id??"");
+    const token=req.body?.statusToken;
+    const amount=req.body?.amountRappen;
+
+    try{
+
+      const {
+        validTipAmountV4836,
+        reserveAndCreateTipV4836
+      }=await import(
+        "../modules/aloNow/aloNowTipCheckout.v4836.js"
+      );
+
+      if(
+        !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ||
+        typeof token!=="string" ||
+        !/^[A-Za-z0-9_-]{43}$/.test(token) ||
+        !validTipAmountV4836(amount)
+      ){
+        return res.status(400).json({
+          ok:false,
+          error:"INVALID_TIP_REQUEST"
+        });
+      }
+
+      const result=await reserveAndCreateTipV4836(
+        id,
+        token,
+        amount
+      );
+
+      return res.json(result);
+
+    }catch(error){
+
+      const message=error instanceof Error
+        ?error.message
+        :"UNKNOWN_ERROR";
+
+      if(
+        message==="TIP_ALREADY_EXISTS_OR_NOT_ELIGIBLE"
+      ){
+        return res.status(409).json({
+          ok:false,
+          checkoutAvailable:false,
+          error:"TIP_STATUS_REFRESH_REQUIRED"
+        });
+      }
+
+      if(message==="INVALID_TIP_REQUEST"){
+        return res.status(400).json({
+          ok:false,
+          error:"INVALID_TIP_REQUEST"
+        });
+      }
+
+      return res.status(503).json({
+        ok:false,
+        checkoutAvailable:false,
+        error:"TIP_CHECKOUT_UNAVAILABLE"
+      });
+    }
+  }
+);
+
+
+// ALO_NOW_V4836K_ADMIN_TIP_AUDIT
+// Admin-only reconciliation.
+// No charges, refunds or payouts executed.
+
+aloNowRouter.post(
+  "/admin/tips/reconcile",
+  requireStaffAuth,
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    try{
+
+      const staff=getStaffUser(res);
+
+      if(
+        String(staff.role??"").toUpperCase()
+          !=="ADMIN"
+      ){
+        return res.status(403).json({
+          ok:false,error:"FORBIDDEN"
+        });
+      }
+
+      const {db}=await import(
+        "../database/db.js"
+      );
+
+      const activeAdmin=await db.query(`
+        SELECT id
+        FROM staff_users
+        WHERE id::text=$1
+          AND UPPER(role::text)='ADMIN'
+          AND active=TRUE
+      `,[String(staff.id)]);
+
+      if(activeAdmin.rows.length!==1){
+
+        return res.status(403).json({
+          ok:false,error:"FORBIDDEN"
+        });
+
+      }
+
+      if(
+        process.env.ALO_NOW_TIP_RECONCILIATION_READY
+          !=="true"
+      ){
+
+        return res.status(503).json({
+          ok:false,
+          error:"TIP_RECONCILIATION_DISABLED"
+        });
+
+      }
+
+      const limit=req.body?.limit??10;
+
+      if(
+        typeof limit!=="number" ||
+        !Number.isSafeInteger(limit) ||
+        limit<1 ||
+        limit>25
+      ){
+
+        return res.status(400).json({
+          ok:false,
+          error:"INVALID_TIP_AUDIT_LIMIT"
+        });
+
+      }
+
+      const {
+        auditKnownTipsV4836
+      }=await import(
+        "../modules/aloNow/aloNowTipAudit.v4836.js"
+      );
+
+      const report=
+        await auditKnownTipsV4836(limit);
+
+      return res.json(report);
+
+    }catch(error){
+
+      const message=error instanceof Error
+        ?error.message
+        :"UNKNOWN_ERROR";
+
+      if(message==="TIP_AUDIT_ALREADY_RUNNING"){
+
+        return res.status(409).json({
+          ok:false,
+          error:"TIP_AUDIT_ALREADY_RUNNING"
+        });
+
+      }
+
+      return res.status(503).json({
+        ok:false,
+        error:"TIP_AUDIT_UNAVAILABLE"
+      });
+
+    }
+  }
+);
+
+
+
+// ALO_NOW_V4836N4_ADMIN_PAYOUT
+
+aloNowRouter.post(
+  "/admin/tips/payouts/record",
+  requireStaffAuth,
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    try{
+
+      const staff=getStaffUser(res);
+
+      if(
+        String(staff.role??"").toUpperCase()
+          !=="ADMIN"
+      ){
+        return res.status(403).json({
+          ok:false,
+          error:"ADMIN_REQUIRED"
+        });
+      }
+
+      if(
+        process.env.ALO_NOW_TIP_PAYOUT_RECORD_ENABLED
+          !=="true"
+      ){
+        return res.status(503).json({
+          ok:false,
+          error:"TIP_PAYOUT_DISABLED"
+        });
+      }
+
+      const {recordTipPayoutV4836}=await import(
+        "../modules/aloNow/aloNowTipPayoutRecord.v4836.js"
+      );
+
+      const result=await recordTipPayoutV4836(
+        String(staff.id),
+        req.body
+      );
+
+      return res.json(result);
+
+    }catch(error){
+
+      const message=error instanceof Error
+        ?error.message
+        :"UNKNOWN_ERROR";
+
+      if(message==="ADMIN_REQUIRED"){
+        return res.status(403).json({
+          ok:false,error:message
+        });
+      }
+
+      if(
+        message.startsWith("INVALID_") ||
+        message==="TRANSFER_CONFIRMATION_REQUIRED"
+      ){
+        return res.status(400).json({
+          ok:false,error:message
+        });
+      }
+
+      if(message==="DRIVER_NOT_FOUND"){
+        return res.status(404).json({
+          ok:false,error:message
+        });
+      }
+
+      if([
+        "PAYOUT_REFERENCE_CONFLICT",
+        "PAYOUT_REVIEW_REQUIRED",
+        "PAYOUT_EXCEEDS_BALANCE"
+      ].includes(message)){
+        return res.status(409).json({
+          ok:false,error:message
+        });
+      }
+
+      return res.status(503).json({
+        ok:false,
+        error:"TIP_PAYOUT_RECORD_UNAVAILABLE"
+      });
+
+    }
+  }
+);
+
+// ALO_NOW_V4836_TIP_READ_API
+
+aloNowRouter.get(
+  "/driver/tips",
+  requireStaffAuth,
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    try{
+
+      const staff=getStaffUser(res);
+
+      const {readTipAccountV4836}=await import(
+        "../modules/aloNow/aloNowTipFinance.v4836.js"
+      );
+
+      return res.json(
+        await readTipAccountV4836(String(staff.id))
+      );
+
+    }catch(error){
+
+      return res.status(503).json({
+        ok:false,
+        error:"DRIVER_TIP_ACCOUNT_UNAVAILABLE"
+      });
+
+    }
+  }
+);
+
+aloNowRouter.get(
+  "/admin/tips",
+  requireStaffAuth,
+  async(req,res)=>{
+
+    res.setHeader("Cache-Control","no-store");
+
+    try{
+
+      const staff=getStaffUser(res);
+      const {db}=await import("../database/db.js");
+
+      const permission=await db.query(`
+        SELECT id FROM staff_users
+        WHERE id=$1
+          AND active=true
+          AND UPPER(role::text)='ADMIN'
+      `,[staff.id]);
+
+      if(permission.rows.length!==1){
+
+        return res.status(403).json({
+          ok:false,
+          error:"ADMIN_REQUIRED"
+        });
+
+      }
+
+      const {readTipAccountV4836}=await import(
+        "../modules/aloNow/aloNowTipFinance.v4836.js"
+      );
+
+      return res.json(
+        await readTipAccountV4836(null)
+      );
+
+    }catch(error){
+
+      return res.status(503).json({
+        ok:false,
+        error:"ADMIN_TIP_ACCOUNT_UNAVAILABLE"
+      });
+
+    }
+  }
+);
+
 // ALO_NOW_V4231_ADMIN_FEEDBACK
 
 aloNowRouter.get(
@@ -3855,10 +4446,26 @@ aloNowRouter.get(
           f.service_rating,
           f.comment,
           f.created_at,
-          f.updated_at
+          f.updated_at,
+          CASE
+            WHEN t.payment_status IN (
+              'PAID','PARTIALLY_REFUNDED','REFUNDED'
+            )
+            AND t.paid_at IS NOT NULL
+            AND t.capture_reference IS NOT NULL
+            THEN t.amount_rappen-t.refunded_rappen
+            ELSE NULL
+          END AS tip_rappen,
+          t.payment_status AS tip_payment_status
         FROM alo_now_driver_feedback f
         JOIN alo_now_deliveries d
           ON d.id=f.delivery_id
+        LEFT JOIN alo_now_tip_payments_v4836 t
+          ON t.delivery_id=f.delivery_id
+          AND t.request_id=f.request_id
+          AND t.original_order_id=f.shopify_order_id
+          AND t.driver_user_id=f.driver_user_id
+          AND t.workspace=d.fulfillment_workspace
         ORDER BY f.updated_at DESC
         LIMIT 100
       `);

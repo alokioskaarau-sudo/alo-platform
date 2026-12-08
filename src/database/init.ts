@@ -2279,7 +2279,143 @@ console.log(
 
   await ensureAloNowGpsSchema();
 
-    // ALO_NOW_V4231_FEEDBACK_SCHEMA
+
+    // ALO_NOW_V4836_TIP_SCHEMA
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS
+      alo_now_tip_payments_v4836 (
+
+        request_id UUID PRIMARY KEY
+          REFERENCES alo_now_order_requests(id),
+
+        delivery_id BIGINT NOT NULL UNIQUE
+          REFERENCES alo_now_deliveries(id),
+
+        original_order_id TEXT NOT NULL UNIQUE,
+
+        driver_user_id BIGINT NOT NULL
+          REFERENCES staff_users(id),
+
+        workspace TEXT NOT NULL
+          CHECK(workspace IN ('AARAU','OLTEN')),
+
+        checkout_reference UUID NOT NULL UNIQUE,
+
+        draft_order_id TEXT UNIQUE,
+
+        tip_shopify_order_id TEXT UNIQUE,
+
+        capture_reference TEXT UNIQUE,
+
+        amount_rappen INTEGER NOT NULL
+          CHECK(amount_rappen BETWEEN 100 AND 10000),
+
+        refunded_rappen INTEGER NOT NULL DEFAULT 0
+          CHECK(refunded_rappen >= 0),
+
+        currency TEXT NOT NULL DEFAULT 'CHF'
+          CHECK(currency='CHF'),
+
+        payment_status TEXT NOT NULL DEFAULT 'RESERVED'
+          CHECK(payment_status IN (
+            'RESERVED',
+            'CREATE_UNCERTAIN',
+            'CHECKOUT_READY',
+            'PAID',
+            'PARTIALLY_REFUNDED',
+            'REFUNDED',
+            'CANCELLED'
+          )),
+
+        paid_at TIMESTAMPTZ,
+
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+        CHECK(refunded_rappen <= amount_rappen),
+
+        CHECK(
+          tip_shopify_order_id IS NULL
+          OR tip_shopify_order_id <> original_order_id
+        ),
+
+        CHECK(
+          payment_status NOT IN (
+            'PAID','PARTIALLY_REFUNDED','REFUNDED'
+          )
+          OR (
+            paid_at IS NOT NULL
+            AND capture_reference IS NOT NULL
+            AND tip_shopify_order_id IS NOT NULL
+            AND draft_order_id IS NOT NULL
+          )
+        )
+      );
+
+      CREATE INDEX IF NOT EXISTS
+      alo_now_tip_driver_v4836_idx
+      ON alo_now_tip_payments_v4836(
+        driver_user_id,workspace,paid_at
+      );
+    `);
+
+
+    // ALO_NOW_V4836E_CHECKOUT_RECOVERY
+    await db.query(`
+      ALTER TABLE alo_now_tip_payments_v4836
+        ADD COLUMN IF NOT EXISTS checkout_url TEXT;
+    `);
+
+  // ALO_NOW_V4836L_TIP_AUDIT_SCHEMA
+  await db.query(`
+    ALTER TABLE alo_now_tip_payments_v4836
+      ADD COLUMN IF NOT EXISTS reconciliation_checked_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS reconciliation_review_required BOOLEAN
+        NOT NULL DEFAULT FALSE;
+  `);
+
+  // ALO_NOW_V4836N_PAYOUT_SCHEMA
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS
+      alo_now_tip_payouts_v4836 (
+
+      id UUID PRIMARY KEY,
+
+      driver_user_id BIGINT NOT NULL
+        REFERENCES staff_users(id),
+
+      recorded_by_user_id BIGINT NOT NULL
+        REFERENCES staff_users(id),
+
+      amount_rappen INTEGER NOT NULL
+        CHECK(amount_rappen > 0),
+
+      currency TEXT NOT NULL DEFAULT 'CHF'
+        CHECK(currency='CHF'),
+
+      method TEXT NOT NULL
+        CHECK(method IN ('BANK','TWINT','CASH')),
+
+      external_reference TEXT NOT NULL UNIQUE
+        CHECK(char_length(external_reference)
+          BETWEEN 6 AND 120),
+
+      paid_at TIMESTAMPTZ NOT NULL,
+
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+      CHECK(paid_at <= created_at)
+    );
+
+    CREATE INDEX IF NOT EXISTS
+      alo_now_tip_payout_driver_idx
+    ON alo_now_tip_payouts_v4836(
+      driver_user_id,paid_at DESC
+    );
+  `);
+
+  // ALO_NOW_V4231_FEEDBACK_SCHEMA
 
     await db.query(`
       CREATE TABLE IF NOT EXISTS alo_now_driver_feedback (

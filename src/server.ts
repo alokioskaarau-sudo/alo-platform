@@ -1343,6 +1343,18 @@ async function startServer() {
     // --------------------------------------------------------
 
     await initializeDatabase();
+    // ALO_NOW_V4836M_SCHEDULER
+    if(process.env.ALO_NOW_TIP_AUDIT_ENABLED==="true" &&
+       process.env.ALO_NOW_TIP_RECONCILIATION_READY==="true"){
+      try{
+        const {startTipSchedulerV4836}=await import(
+          "./modules/aloNow/aloNowTipScheduler.v4836.js"
+        );
+        startTipSchedulerV4836();
+      }catch{
+        console.error("[ALO NOW TIP AUDIT] Startup failed");
+      }
+    }
     // V129: START GPS RETENTION AFTER DATABASE INIT
     startAloNowGpsCleanupScheduler();
     startCalendarReminderWorker();

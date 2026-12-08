@@ -10,6 +10,63 @@ import {
   quoteDriverCommissionV4303
 } from "./aloNowDriverTariff.v4303.js";
 
+
+export function verifiedNetTipV4836J(
+  amount:unknown,
+  refunded:unknown,
+  status:unknown
+):number|null{
+
+  function integer(value:unknown):number|null{
+
+    if(
+      typeof value!=="number" &&
+      typeof value!=="string"
+    )return null;
+
+    if(!/^[0-9]+$/.test(String(value))){
+      return null;
+    }
+
+    const number=Number(value);
+
+    return Number.isSafeInteger(number)
+      ?number:null;
+  }
+
+  const gross=integer(amount);
+  const refund=integer(refunded);
+
+  if(
+    gross===null ||
+    refund===null ||
+    gross<100 ||
+    gross>10000 ||
+    refund>gross
+  )return null;
+
+  if(status==="PAID" && refund===0){
+    return gross;
+  }
+
+  if(
+    status==="PARTIALLY_REFUNDED" &&
+    refund>0 &&
+    refund<gross
+  ){
+    return gross-refund;
+  }
+
+  if(
+    status==="REFUNDED" &&
+    refund===gross
+  ){
+    return 0;
+  }
+
+  return null;
+}
+
 export async function readDeliveryEarningsV4304(
   orderId: string,
   driverUserId: string,
@@ -24,6 +81,61 @@ export async function readDeliveryEarningsV4304(
     throw new Error("INVALID_EARNINGS_SCOPE");
   }
 
+
+  // ALO_NOW_V4836J_INDEPENDENT_TIP
+  // Verified customer tips are independent of
+  // commission calculation and commission booking.
+
+  const tipResult=await db.query(`
+    SELECT
+      t.amount_rappen,
+      t.refunded_rappen,
+      t.payment_status
+    FROM alo_now_tip_payments_v4836 t
+    JOIN alo_now_deliveries d
+      ON d.id=t.delivery_id
+      AND d.shopify_order_id=t.original_order_id
+      AND d.assigned_driver_user_id=t.driver_user_id
+      AND d.fulfillment_workspace=t.workspace
+    JOIN alo_now_payment_states p
+      ON p.request_id=t.request_id
+      AND p.shopify_order_id=t.original_order_id
+    JOIN alo_now_order_requests r
+      ON r.id=t.request_id
+      AND r.workspace=t.workspace
+    WHERE t.original_order_id=$1
+      AND t.driver_user_id::text=$2
+      AND t.workspace=$3
+      AND t.currency='CHF'
+      AND t.paid_at IS NOT NULL
+      AND t.capture_reference IS NOT NULL
+      AND t.tip_shopify_order_id IS NOT NULL
+      AND t.draft_order_id IS NOT NULL
+      AND t.payment_status IN (
+        'PAID',
+        'PARTIALLY_REFUNDED',
+        'REFUNDED'
+      )
+      AND d.delivery_status='DELIVERED'
+      AND d.delivered_at IS NOT NULL
+      AND d.cancelled_at IS NULL
+      AND p.phase='PAYMENT_CONFIRMED'
+      AND p.payment_method='ONLINE'
+  `,[orderId,driverUserId,workspace]);
+
+  let independentTipRappen:number|null=null;
+
+  if(tipResult.rows.length===1){
+
+    const tip=tipResult.rows[0];
+
+    independentTipRappen=verifiedNetTipV4836J(
+      tip.amount_rappen,
+      tip.refunded_rappen,
+      tip.payment_status
+    );
+  }
+
   const result = await db.query(`
     SELECT
 
@@ -31,6 +143,21 @@ export async function readDeliveryEarningsV4304(
       d.delivery_status,
       d.delivered_at,
       r.road_distance_km,
+
+      (
+        SELECT t.amount_rappen-t.refunded_rappen
+        FROM alo_now_tip_payments_v4836 t
+        WHERE t.delivery_id=d.id
+          AND t.original_order_id=d.shopify_order_id
+          AND t.driver_user_id::text=$2
+          AND t.workspace=$3
+          AND t.currency='CHF'
+          AND t.payment_status IN (
+            'PAID','PARTIALLY_REFUNDED','REFUNDED'
+          )
+          AND t.paid_at IS NOT NULL
+          AND t.capture_reference IS NOT NULL
+      ) AS verified_tip_rappen,
 
       q.status AS quote_status,
       q.driver_user_id AS quote_driver,
@@ -108,7 +235,7 @@ export async function readDeliveryEarningsV4304(
     reason,
     calculatedCommissionRappen:null,
     bookedCommissionRappen:null,
-    tipRappen:null,
+    tipRappen:independentTipRappen,
     payoutEnabled:false
   });
 
@@ -185,7 +312,7 @@ export async function readDeliveryEarningsV4304(
     bookedCommissionRappen:
       count===1 ? booked : null,
 
-    tipRappen:null,
+    tipRappen:independentTipRappen,
 
     // Never infer payout authorization
     // from a calculated amount.
