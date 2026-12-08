@@ -61,6 +61,184 @@ import {
   getAloNowAvailability,
 } from "../modules/aloNow/aloNowAvailability.service.js";
 
+// ALO_V4804_OFFER_DATA_CACHE
+type AloOfferDataV4804 = {
+  total_price: string | null;
+  currency: string | null;
+  roadDistanceKm: number | null;
+  roadDurationSeconds: number | null;
+  estimatedCommissionRappen: number | null;
+};
+
+const aloOfferCacheV4804 = new Map<
+  string,
+  {
+    expires: number;
+    promise: Promise<AloOfferDataV4804>;
+  }
+>();
+
+async function readOfferDataV4804(
+  orderId: string,
+  workspace: string
+): Promise<AloOfferDataV4804> {
+
+  const empty: AloOfferDataV4804 = {
+    total_price: null,
+    currency: null,
+    roadDistanceKm: null,
+    roadDurationSeconds: null,
+    estimatedCommissionRappen: null
+  };
+
+  if (
+    !/^gid:\/\/shopify\/Order\/[1-9][0-9]*$/.test(orderId) ||
+    (workspace !== "AARAU" && workspace !== "OLTEN")
+  ) return empty;
+
+  const key = workspace + ":" + orderId;
+  const now = Date.now();
+
+  for (const [id, entry] of aloOfferCacheV4804) {
+    if (entry.expires <= now) {
+      aloOfferCacheV4804.delete(id);
+    }
+  }
+
+  const cached = aloOfferCacheV4804.get(key);
+
+  if (cached && cached.expires > now) {
+    return cached.promise;
+  }
+
+  if (aloOfferCacheV4804.size >= 256) {
+    return empty;
+  }
+
+  const promise = (async (): Promise<AloOfferDataV4804> => {
+
+    const result = {...empty};
+
+    try {
+      const {getShopifyOrderById} =
+        await import("../integrations/shopify/orders.js");
+
+      const order = await getShopifyOrderById(orderId);
+
+      if (
+        !order ||
+        String(order.id) !== orderId ||
+        order.displayFinancialStatus !== "PAID" ||
+        order.cancelledAt
+      ) return result;
+
+      const money =
+        order.currentTotalPriceSet?.shopMoney ??
+        order.totalPriceSet?.shopMoney;
+
+      const amount = String(money?.amount ?? "");
+
+      if (
+        money?.currencyCode === "CHF" &&
+        /^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$/.test(amount)
+      ) {
+        result.total_price = amount;
+        result.currency = "CHF";
+      }
+
+      const address = order.shippingAddress;
+
+      if (
+        !address?.address1 ||
+        !address?.zip ||
+        !address?.city
+      ) return result;
+
+      const fullAddress = [
+        address.address1,
+        address.address2,
+        `${address.zip} ${address.city}`,
+        address.country ?? "Schweiz"
+      ].filter(Boolean).join(", ");
+
+      const road = await getVerifiedAloNowQuote(
+        fullAddress,
+        workspace
+      );
+
+      if (
+        road.status !== "STANDARD" &&
+        road.status !== "MANUAL_APPROVAL"
+      ) return result;
+
+      if (
+        typeof road.roadDistanceKm === "number" &&
+        Number.isFinite(road.roadDistanceKm) &&
+        road.roadDistanceKm >= 0
+      ) {
+        result.roadDistanceKm = road.roadDistanceKm;
+      }
+
+      if (
+        typeof road.roadDurationSeconds === "number" &&
+        Number.isFinite(road.roadDurationSeconds) &&
+        road.roadDurationSeconds >= 0
+      ) {
+        result.roadDurationSeconds =
+          road.roadDurationSeconds;
+      }
+
+      // Informational tariff calculation only.
+      // Does not create a commission booking or entitlement.
+      if (
+        road.status === "STANDARD" &&
+        result.roadDistanceKm !== null &&
+        result.roadDistanceKm > 0
+      ) {
+        const {quoteDriverCommissionV1861} =
+          await import(
+            "../modules/aloNow/aloNowDriverTariff.v1861.js"
+          );
+
+        const quote = quoteDriverCommissionV1861(
+          Math.round(result.roadDistanceKm * 1000)
+        );
+
+        result.estimatedCommissionRappen =
+          quote.quotedCommissionRappen;
+      }
+
+    } catch {
+      // Keep unavailable fields null.
+    }
+
+    return result;
+  })();
+
+  const entry = {
+    expires: now + 60000,
+    promise
+  };
+
+  aloOfferCacheV4804.set(key, entry);
+
+  void promise.then(data => {
+    if (aloOfferCacheV4804.get(key) !== entry) return;
+
+    entry.expires = Date.now() + (
+      data.total_price !== null &&
+      data.roadDistanceKm !== null &&
+      data.roadDurationSeconds !== null
+        ? 60000
+        : 15000
+    );
+  });
+
+  return promise;
+}
+
+
+
 const aloNowRouter =
   Router();
 
@@ -297,10 +475,22 @@ aloNowRouter.get(
         );
 
       // ALO_NOW_V4129_OFFER_DETAILS
+      // ALO_V4808E_PRODUCTION_OFFER_ENRICHMENT
       const candidates = await Promise.all(
-        deliveries.map(
-          toAloNowOfferPreviewV4129
-        )
+        deliveries.map(async delivery => {
+          const preview =
+            await toAloNowOfferPreviewV4129(delivery);
+
+          const data = await readOfferDataV4804(
+            String(delivery.shopify_order_id),
+            String(delivery.fulfillment_workspace)
+          );
+
+          return {
+            ...preview,
+            ...data
+          };
+        })
       );
 
       // Check eligibility again after the Shopify fetch.

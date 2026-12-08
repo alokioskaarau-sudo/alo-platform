@@ -114,14 +114,33 @@ async function resolveSwissStreetAddress(
   ];
 }
 
-async function getDrivingKm(origin: Coordinates, target: Coordinates, apiKey: string): Promise<number | null> {
+async function getDrivingKm(origin: Coordinates, target: Coordinates, apiKey: string): Promise<{
+    km: number | null;
+    durationSeconds: number | null;
+  }> {
   const result = await getJson(ROUTE_URL, {
     method: "POST",
     headers: { Authorization: apiKey, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ coordinates: [origin, target], instructions: false }),
-  }) as { routes?: Array<{ summary?: { distance?: number } }> };
+  }) as { routes?: Array<{ summary?: { distance?: number; duration?: number } }> };
   const metres = result.routes?.[0]?.summary?.distance;
-  return typeof metres === "number" && Number.isFinite(metres) && metres >= 0 ? metres / 1000 : null;
+  // ALO_V4808C_DURATION
+  const seconds = result.routes?.[0]?.summary?.duration;
+
+  return {
+    km:
+      typeof metres === "number" &&
+      Number.isFinite(metres) &&
+      metres >= 0
+        ? metres / 1000
+        : null,
+    durationSeconds:
+      typeof seconds === "number" &&
+      Number.isFinite(seconds) &&
+      seconds >= 0
+        ? Math.ceil(seconds)
+        : null
+  };
 }
 
 export async function getVerifiedAloNowQuote(address: string, workspace: Workspace) {
@@ -139,18 +158,21 @@ export async function getVerifiedAloNowQuote(address: string, workspace: Workspa
       manualReviewRequired: true, deliveryFeeCHF: null, roadDistanceKm: null,
       message: "Adresse nicht eindeutig gefunden. Bitte Strasse, Hausnummer, PLZ und Ort prüfen."
     };
-    const km = await getDrivingKm(origin, target, key);
+    const road = await getDrivingKm(origin, target, key);
+    const km = road.km;
     const result = calculateAloNowDeliveryQuote(km);
     if (result.status === "STANDARD") return {
       ok: true, status: "STANDARD", checkoutAllowed: false,
       manualReviewRequired: false, deliveryFeeCHF: result.deliveryFeeCHF,
       roadDistanceKm: Number(result.distanceKm.toFixed(2)),
+      roadDurationSeconds: road.durationSeconds,
       message: "Lieferzone geprüft: CHF 9.90 Liefergebühr. Eine Bestellung ist hier noch nicht möglich."
     };
     if (result.status === "MANUAL_APPROVAL") return {
       ok: true, status: "MANUAL_APPROVAL", checkoutAllowed: false,
       manualReviewRequired: true, deliveryFeeCHF: null,
       roadDistanceKm: Number(result.distanceKm.toFixed(2)),
+      roadDurationSeconds: road.durationSeconds,
       message: "Über 12 km Fahrstrecke: individuelles Angebot nach Admin-Freigabe erforderlich."
     };
     return { ok: true, status: "ROUTE_UNVERIFIED", checkoutAllowed: false,
